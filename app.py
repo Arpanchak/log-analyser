@@ -159,7 +159,8 @@ def available_projects():
 def add_project():
     d = _body()
     return jsonify(service.add_project(d.get("name", ""), d.get("path", ""), d.get("log_format", "auto"),
-                                       d.get("github_repo", ""), d.get("domain_hint", ""))), 201
+                                       d.get("github_repo", ""), d.get("domain_hint", ""),
+                                       d.get("ci_workflow", ""), d.get("ci_artifact", ""))), 201
 
 
 @app.post("/api/projects/clone")
@@ -173,6 +174,8 @@ def clone_project():
         log_format=d.get("log_format", "auto"),
         github_repo=d.get("github_repo", ""),
         domain_hint=d.get("domain_hint", ""),
+        ci_workflow=d.get("ci_workflow", ""),
+        ci_artifact=d.get("ci_artifact", ""),
     )
     return jsonify(result), 201
 
@@ -243,6 +246,16 @@ def rerun(case_id):
     upload = request.files.get("file")
     text = upload.read().decode("utf-8", errors="replace") if upload else _body().get("log", "")
     return jsonify(service.submit_rerun(case_id, text))
+
+
+@app.post("/api/case/<case_id>/ci-rerun")
+def ci_rerun(case_id):
+    return jsonify(service.start_ci_rerun(case_id, _body().get("approved") is True))
+
+
+@app.get("/api/case/<case_id>/ci-rerun")
+def ci_rerun_status(case_id):
+    return jsonify(service.poll_ci_rerun(case_id))
 
 
 @app.post("/api/case/<case_id>/kb")

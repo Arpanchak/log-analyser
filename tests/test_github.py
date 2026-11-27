@@ -161,3 +161,143 @@ def test_api_error_is_reported(monkeypatch):
     _mock_client(monkeypatch, lambda req: httpx.Response(403, text="forbidden"))
     with pytest.raises(GitHubError, match="403"):
         github.create_issue("o/r", "t", "b")
+
+
+# ── workflow rerun on a fix branch ───────────────────────────────────
+
+def test_push_branch_and_open_pull_request_are_separate_steps(monkeypatch):
+    monkeypatch.setattr(config, "GITHUB_DRY_RUN", False)
+    calls = []
+
+    def handler(req):
+        calls.append((req.method, req.url.path))
+        path = req.url.path
+        if req.method == "GET" and path == "/repos/o/r":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if req.method == "GET" and path.endswith("/git/ref/heads/main"):
+            return httpx.Response(200, json={"object": {"sha": "abc"}})
+        if req.method == "GET" and "/contents/" in path:
+            return httpx.Response(404, json={})
+        if req.method == "POST" and path.endswith("/pulls"):
+            return httpx.Response(201, json={"html_url": "https://x/pr/8", "number": 8})
+        return httpx.Response(201, json={})
+
+    _mock_client(monkeypatch, handler)
+    pushed = github.push_branch("o/r", "a.py", "x", "m")
+    assert pushed["dry_run"] is False and not any(c[1].endswith("/pulls") for c in calls)
+    pr = github.open_pull_request("o/r", pushed["branch"], "t", "b")
+    assert pr["number"] == 8 and pr["branch"] == pushed["branch"]
+
+
+def test_push_branch_rejects_unexpected_file_lookup_status(monkeypatch):
+    monkeypatch.setattr(config, "GITHUB_DRY_RUN", False)
+
+    def handler(req):
+        if req.url.path == "/repos/o/r":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if req.url.path.endswith("/git/ref/heads/main"):
+            return httpx.Response(200, json={"object": {"sha": "abc"}})
+        if "/contents/" in req.url.path and req.method == "GET":
+            return httpx.Response(500, text="boom")
+        return httpx.Response(201, json={})
+
+    _mock_client(monkeypatch, handler)
+    with pytest.raises(GitHubError, match="500"):
+        github.push_branch("o/r", "a.py", "x", "m")
+
+
+def test_dry_run_workflow_calls_do_not_touch_network(monkeypatch):
+    monkeypatch.setattr(github, "_client", lambda: pytest.fail("network used"))
+    assert github.push_branch("o/r", "a.py", "x", "m")["dry_run"] is True
+    assert github.open_pull_request("o/r", "b", "t", "x")["dry_run"] is True
+    assert github.dispatch_workflow("o/r", "w.yml", "b") == {"dry_run": True}
+    assert github.delete_branch("o/r", "log-analyser/fix-1") is False
+
+
+def test_dispatch_workflow_live(monkeypatch):
+    monkeypatch.setattr(config, "GITHUB_DRY_RUN", False)
+    seen = {}
+
+    def handler(req):
+        seen["path"], seen["body"] = req.url.path, req.read()
+        return httpx.Response(204)
+
+    _mock_client(monkeypatch, handler)
+    assert github.dispatch_workflow("o/r", "rerun.yml", "log-analyser/fix-1", {"test_id": "t"}) == {"dry_run": False}
+    assert seen["path"] == "/repos/o/r/actions/workflows/rerun.yml/dispatches"
+    assert b"log-analyser/fix-1" in seen["body"] and b"test_id" in seen["body"]
+
+
+def test_find_run(monkeypatch):
+    runs = []
+    _mock_client(monkeypatch, lambda req: httpx.Response(200, json={"workflow_runs": runs}))
+    assert github.find_run("o/r", "w.yml", "b") is None
+    runs.append({"id": 5, "status": "completed", "conclusion": "success", "html_url": "https://x/5"})
+    assert github.find_run("o/r", "w.yml", "b") == {
+        "id": 5, "status": "completed", "conclusion": "success", "url": "https://x/5"}
+    runs[:] = [{"id": 6, "status": "queued", "conclusion": None}]
+    assert github.find_run("o/r", "w.yml", "b") == {"id": 6, "status": "queued", "conclusion": "", "url": ""}
+
+
+def _zip(files: dict) -> bytes:
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, text in files.items():
+            zf.writestr(name, text)
+    return buf.getvalue()
+
+
+def _artifact_handler(listing, archive):
+    def handler(req):
+        if req.url.path.endswith("/artifacts"):
+            return httpx.Response(200, json={"artifacts": listing})
+        return archive(req)
+    return handler
+
+
+def test_download_artifact_reads_first_file(monkeypatch):
+    listing = [{"name": "other", "archive_download_url": "https://api.test/zip/0", "size_in_bytes": 5},
+               {"name": "rerun-log", "archive_download_url": "https://api.test/zip/1", "size_in_bytes": 5}]
+    _mock_client(monkeypatch, _artifact_handler(
+        listing, lambda req: httpx.Response(200, content=_zip({"b.log": "second", "a.log": "tests/x PASSED\n"}))))
+    assert github.download_artifact("o/r", 5, "rerun-log") == "tests/x PASSED\n"
+
+
+@pytest.mark.parametrize("listing,archive,message", [
+    ([], lambda req: httpx.Response(200), "no artifact named"),
+    ([{"name": "rerun-log", "expired": True, "archive_download_url": "u", "size_in_bytes": 1}],
+     lambda req: httpx.Response(200), "no artifact named"),
+    ([{"name": "rerun-log", "archive_download_url": "u", "size_in_bytes": 10**9}],
+     lambda req: httpx.Response(200), "too large"),
+    ([{"name": "rerun-log", "archive_download_url": "https://api.test/z", "size_in_bytes": 1}],
+     lambda req: httpx.Response(410, text="gone"), "410"),
+    ([{"name": "rerun-log", "archive_download_url": "https://api.test/z", "size_in_bytes": 1}],
+     lambda req: httpx.Response(200, content=b"not a zip"), "not a valid zip"),
+    ([{"name": "rerun-log", "archive_download_url": "https://api.test/z", "size_in_bytes": 1}],
+     lambda req: httpx.Response(200, content=_zip({})), "empty"),
+])
+def test_download_artifact_errors(monkeypatch, listing, archive, message):
+    _mock_client(monkeypatch, _artifact_handler(listing, archive))
+    with pytest.raises(GitHubError, match=message):
+        github.download_artifact("o/r", 5, "rerun-log")
+
+
+def test_delete_branch_only_removes_own_branches_and_never_raises(monkeypatch):
+    monkeypatch.setattr(config, "GITHUB_DRY_RUN", False)
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path))
+        return httpx.Response(204)
+
+    _mock_client(monkeypatch, handler)
+    assert github.delete_branch("o/r", "main") is False and seen == []          # not ours
+    assert github.delete_branch("bad", "log-analyser/fix-1") is False
+    assert github.delete_branch("o/r", "log-analyser/fix-1") is True
+    assert seen == [("DELETE", "/repos/o/r/git/refs/heads/log-analyser/fix-1")]
+    _mock_client(monkeypatch, lambda req: httpx.Response(422, text="nope"))
+    assert github.delete_branch("o/r", "log-analyser/fix-1") is False
+    monkeypatch.setattr(github, "_client", lambda: (_ for _ in ()).throw(GitHubError("no token")))
+    assert github.delete_branch("o/r", "log-analyser/fix-1") is False

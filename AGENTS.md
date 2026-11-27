@@ -17,7 +17,7 @@ Diagrams: `docs/flow-diagram.md`. User docs: `README.md`.
 | Path | Role |
 |---|---|
 | `app.py` | Flask JSON API + `templates/index.html` (light-theme SPA, 3 tabs) |
-| `mcp_server.py` | 14 MCP tools (v2 API: `from mcp.server.mcpserver import MCPServer`, `@mcp.tool()`) |
+| `mcp_server.py` | 16 MCP tools (v2 API: `from mcp.server.mcpserver import MCPServer`, `@mcp.tool()`) |
 | `run.py` | Container entrypoint: gunicorn (:5000) + MCP streamable-http (:8001/mcp). Linux only |
 | `core/service.py` | All orchestration; the only layer web/MCP call |
 | `core/projects.py` | Registry in `DATA_DIR/projects.json`; paths must stay inside `PROJECTS_ROOT` |
@@ -26,8 +26,8 @@ Diagrams: `docs/flow-diagram.md`. User docs: `README.md`.
 | `core/locator.py` | Stack-trace frames (py/java/go/shell/...) → files in the project repo |
 | `core/classifier.py` | LLM classification + confidence gate + missing-info questions |
 | `core/patcher.py` | OLD/NEW block patches, diff built locally; `replay()` for KB fixes |
-| `core/kb.py` | SQLite KB (`DATA_DIR/knowledge.db`), Jaccard similarity on normalised signatures |
-| `core/github.py` | REST client; every function takes `repo` first; dry-run support |
+| `core/kb.py` | SQLite KB (`DATA_DIR/<project>/knowledge.db`), Jaccard similarity on normalised signatures; above 200 entries `norm_hash` + FTS5/BM25 pick ≤50 candidates to re-rank; `KB_MAX_ENTRIES` pruning |
+| `core/github.py` | REST client; every function takes `repo` first; dry-run support. `push_branch`/`open_pull_request` (split of PR creation), `dispatch_workflow`/`find_run`/`download_artifact`/`delete_branch` for CI reruns |
 | `core/store.py` | JSON store for `runs` (max 30) and `cases` (max 200) |
 | `core/llm.py` | The only entry point for LLM calls (`chat()`); dispatches on `LLM_BACKEND` |
 | `core/llm_bob.py` | Default backend: runs the `bob` CLI (like the original project). Prompt on stdin, `--mode ask`, empty workspace `DATA_DIR/bob-workspace`, key from `BOBSHELL_API_KEY` |
@@ -73,7 +73,15 @@ Tests need no network, LLM or GitHub: `tests/conftest.py` isolates `DATA_DIR`/`P
 
 - `submit_rerun` keeps an attempt counter; `MAX_ATTEMPTS = 2`. `generate_patch` preserves it
   (`rerun.status == "pending"`), and the UI ignores `pending`. A failed rerun clears the patch.
+- CI rerun: `start_ci_rerun` (needs `approved is True`) pushes a `log-analyser/fix-*` branch and dispatches the
+  project's `ci_workflow`; `rerun.status == "running"` blocks `submit_rerun`/`generate_patch`. `poll_ci_rerun`
+  downloads the `ci_artifact` log and calls `submit_rerun`; a timeout (`CI_TIMEOUT_S`) or an unreadable log goes back
+  to `pending` with a `note`, so a log can still be uploaded. At most `MAX_CI_STARTS = 3` runs per case. Passed -> the PR
+  is opened from that branch (`github.open_pull_request`); failed / abandoned / regenerated -> `delete_branch`
+  (only branches matching `log-analyser/*`). In dry-run nothing is pushed and the case stays `pending`.
 - KB status precedence: `verified` > `suggested` > `open_issue`; a lower status never overwrites a higher one.
+- KB retrieval: `_candidates()` is the single path for `search` and `record`; do not reintroduce `SELECT *` scans.
+  Keep `kb_fts` in step through `_fts_put`/`_remove`. `_init` migrates old DBs (adds `norm_hash`, builds the FTS table).
 - Case JSON on disk holds `excerpt`, `patch.new_content` and `kb_hints`; `service._public()` strips them from API output.
 - The mounted projects volume is read-only in compose; PRs use the GitHub contents API, never local writes.
 - `mcp` is 2.x: `FastMCP` does not exist; use `MCPServer`; client is `from mcp import Client`.
@@ -84,8 +92,8 @@ Tests need no network, LLM or GitHub: `tests/conftest.py` isolates `DATA_DIR`/`P
 
 ## Next steps (not built)
 
-1. **Jenkins client**: add the project fields (job, parameter mapping), push a fix branch, trigger the job via the REST API, poll,
-   fetch the log, then call `service.submit_rerun(case_id, log_text)`. Needs: approval before the first run, attempt cap, branch cleanup.
-2. KB: embeddings or FTS ranking, entry editing in the UI, pruning.
+1. **Jenkins client**: same shape as the GitHub Actions rerun (`start_ci_rerun`/`poll_ci_rerun`): add the project fields (job,
+   parameter mapping), trigger the job via the REST API, poll, fetch the log, then call `service.submit_rerun(case_id, log_text)`.
+2. KB: embeddings (hints only, never auto-replay) and entry editing in the UI. FTS retrieval and pruning are done.
 3. Multi-file patches; real git-based PRs; auth on the web UI and MCP endpoint.
 4. Parsers for more frameworks (TAP, Robot, Jest) by adding a function to `core/parsers.py`.

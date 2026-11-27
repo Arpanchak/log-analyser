@@ -24,6 +24,9 @@ _GIT_URL_RE = re.compile(
 LOG_FORMATS = ("auto", "pytest", "junit", "go", "maven", "generic")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 _GH_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+_WORKFLOW_RE = re.compile(r"^[\w.-]+\.ya?ml$")
+_ARTIFACT_RE = re.compile(r"^[\w.-]{1,80}$")
+DEFAULT_CI_ARTIFACT = "rerun-log"
 
 
 def _file() -> Path:
@@ -75,7 +78,7 @@ def get(name: str) -> dict:
 
 
 def add(name: str, path: str = "", log_format: str = "auto", github_repo: str = "",
-        domain_hint: str = "") -> dict:
+        domain_hint: str = "", ci_workflow: str = "", ci_artifact: str = "") -> dict:
     name = (name or "").strip()
     if not _NAME_RE.match(name):
         raise AppError("Project name must be 1-40 characters: letters, digits, '.', '_' or '-'.")
@@ -84,12 +87,19 @@ def add(name: str, path: str = "", log_format: str = "auto", github_repo: str = 
     github_repo = (github_repo or "").strip()
     if github_repo and not _GH_RE.match(github_repo):
         raise AppError("github_repo must look like owner/name.")
+    ci_workflow = (ci_workflow or "").strip()
+    if ci_workflow and not _WORKFLOW_RE.match(ci_workflow):
+        raise AppError("ci_workflow must be a workflow file name such as rerun.yml.")
+    ci_artifact = (ci_artifact or "").strip() or DEFAULT_CI_ARTIFACT
+    if not _ARTIFACT_RE.match(ci_artifact):
+        raise AppError("ci_artifact may only contain letters, digits, '.', '_' and '-'.")
     rel = (path or name).strip()
     if not resolve_root(rel).is_dir():
         raise AppError(f"Directory '{rel}' not found under the projects root.")
     data = _read()
     data[name] = {"name": name, "path": rel, "log_format": log_format,
-                  "github_repo": github_repo, "domain_hint": (domain_hint or "").strip()[:500]}
+                  "github_repo": github_repo, "domain_hint": (domain_hint or "").strip()[:500],
+                  "ci_workflow": ci_workflow, "ci_artifact": ci_artifact}
     _write(data)
     return _view(data[name])
 
@@ -141,7 +151,7 @@ def _inject_token(url: str, token: str) -> str:
 
 def clone_project(git_url: str, name: str = "", token: str = "",
                   log_format: str = "auto", github_repo: str = "",
-                  domain_hint: str = "") -> dict:
+                  domain_hint: str = "", ci_workflow: str = "", ci_artifact: str = "") -> dict:
     """Clone *git_url* into PROJECTS_ROOT/<name> then register and return the project.
 
     Raises AppError if git is not available, the URL looks unsafe, the target
@@ -192,7 +202,12 @@ def clone_project(git_url: str, name: str = "", token: str = "",
         stderr = result.stderr.replace(token, "***") if token else result.stderr
         raise AppError(f"git clone failed: {stderr.strip()[:400]}")
 
-    return add(name, path=name, log_format=log_format, github_repo=github_repo, domain_hint=domain_hint)
+    try:
+        return add(name, path=name, log_format=log_format, github_repo=github_repo, domain_hint=domain_hint,
+                   ci_workflow=ci_workflow, ci_artifact=ci_artifact)
+    except AppError:
+        shutil.rmtree(target, ignore_errors=True)   # invalid fields: do not leave an unregistered clone behind
+        raise
 
 
 def refresh(name: str) -> dict:

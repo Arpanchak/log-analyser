@@ -4,10 +4,16 @@ Matching uses a normalized error signature (timestamps, ids, addresses and numbe
 Jaccard token similarity. Only entries with status "verified" and a stored patch are replayed
 automatically; every other match is passed to the LLM as a hint.
 
+Scaling: small knowledge bases are scanned in full (exact). Above FTS_MIN_ROWS entries, an indexed
+exact-signature hash plus an SQLite FTS5 (BM25) lookup pick at most FTS_CANDIDATES rows, and only
+those are re-ranked with the Jaccard score. If SQLite has no FTS5 the full scan is used. The number
+of entries per project is capped (KB_MAX_ENTRIES); the least useful ones are pruned first.
+
 Each project gets its own SQLite file at DATA_DIR/<project>/knowledge.db so that knowledge is
 fully isolated: a corrupt or heavily-populated DB for one project does not affect any other, and
 backups / exports can be done per-project.
 """
+import hashlib
 import json
 import re
 import sqlite3
@@ -20,6 +26,8 @@ from core.extract import ERROR_RE
 
 STATUSES = ("verified", "suggested", "open_issue")
 _RANK = {"verified": 3, "suggested": 2, "open_issue": 1}
+FTS_MIN_ROWS = 200       # at or below this many entries a full scan is cheap and exact
+FTS_CANDIDATES = 50      # rows handed to the Jaccard re-ranker once FTS is used
 
 _SCHEMA = """CREATE TABLE IF NOT EXISTS kb (
     id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, signature TEXT NOT NULL,
@@ -44,16 +52,119 @@ def _db_path(project: str) -> Path:
     return config.DATA_DIR / "knowledge.db"
 
 
+def _hash(norm: str) -> str:
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()
+
+
+def _fts_text(norm: str) -> str:
+    return " ".join(sorted(_tokens(norm)))
+
+
+def _has_fts(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'kb_fts'").fetchone() is not None
+
+
+def _fts_put(conn: sqlite3.Connection, entry_id: int, norm: str) -> None:
+    conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (entry_id,))
+    conn.execute("INSERT INTO kb_fts(rowid, toks) VALUES (?, ?)", (entry_id, _fts_text(norm)))
+
+
+def _up_to_date(conn: sqlite3.Connection) -> bool:
+    """True when the schema needs no migration (checked without taking a write lock)."""
+    if "norm_hash" not in {r[1] for r in conn.execute("PRAGMA table_info(kb)")} or not _has_fts(conn):
+        return False
+    if conn.execute("SELECT 1 FROM kb WHERE norm_hash IS NULL OR norm_hash = '' LIMIT 1").fetchone():
+        return False
+    return (conn.execute("SELECT COUNT(*) FROM kb_fts").fetchone()[0]
+            == conn.execute("SELECT COUNT(*) FROM kb").fetchone()[0])
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    if "norm_hash" not in {r[1] for r in conn.execute("PRAGMA table_info(kb)")}:
+        conn.execute("ALTER TABLE kb ADD COLUMN norm_hash TEXT DEFAULT ''")
+    conn.execute("CREATE INDEX IF NOT EXISTS kb_norm_hash ON kb(norm_hash)")
+    for row in conn.execute("SELECT id, norm FROM kb WHERE norm_hash IS NULL OR norm_hash = ''").fetchall():
+        conn.execute("UPDATE kb SET norm_hash = ? WHERE id = ?", (_hash(row["norm"]), row["id"]))
+    try:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(toks)")
+    except sqlite3.OperationalError:
+        return                                   # no FTS5 in this SQLite build: full scan is used
+    if conn.execute("SELECT COUNT(*) FROM kb_fts").fetchone()[0] != conn.execute("SELECT COUNT(*) FROM kb").fetchone()[0]:
+        conn.execute("DELETE FROM kb_fts")
+        for row in conn.execute("SELECT id, norm FROM kb").fetchall():
+            _fts_put(conn, row["id"], row["norm"])
+
+
+def _init(conn: sqlite3.Connection) -> None:
+    """Create / migrate the schema: norm_hash column + index, FTS5 table kept in step with kb.
+
+    The web UI analyses several failures in parallel, so many connections can open an old database
+    at once. The migration therefore runs inside BEGIN IMMEDIATE (one writer at a time) and checks
+    again once it holds the lock; an up-to-date database never takes the lock.
+    """
+    conn.execute(_SCHEMA)
+    if _up_to_date(conn):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _migrate(conn)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 def _conn(project: str = "") -> sqlite3.Connection:
     conn = sqlite3.connect(_db_path(project), timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.execute(_SCHEMA)
+    _init(conn)
     return conn
+
+
+def _candidates(conn: sqlite3.Connection, project: str, signature: str) -> list[sqlite3.Row]:
+    """Rows worth scoring against *signature*: everything for a small KB, else hash + BM25 picks."""
+    total = conn.execute("SELECT COUNT(*) FROM kb WHERE project = ?", (project,)).fetchone()[0]
+    if total <= FTS_MIN_ROWS or not _has_fts(conn):
+        return conn.execute("SELECT * FROM kb WHERE project = ?", (project,)).fetchall()
+    norm = normalize(signature)
+    ids = {r[0] for r in conn.execute(
+        "SELECT id FROM kb WHERE project = ? AND norm_hash = ?", (project, _hash(norm)))}
+    query = " OR ".join(f'"{t}"' for t in sorted(_tokens(norm)))
+    if query:
+        ids |= {r[0] for r in conn.execute(
+            "SELECT kb.id FROM kb_fts JOIN kb ON kb.id = kb_fts.rowid "
+            "WHERE kb_fts MATCH ? AND kb.project = ? ORDER BY bm25(kb_fts) LIMIT ?",
+            (query, project, FTS_CANDIDATES))}
+    if not ids:
+        return []
+    marks = ",".join("?" * len(ids))
+    return conn.execute(f"SELECT * FROM kb WHERE id IN ({marks})", list(ids)).fetchall()
+
+
+def _remove(conn: sqlite3.Connection, entry_id: int) -> int:
+    cur = conn.execute("DELETE FROM kb WHERE id = ?", (entry_id,))
+    if _has_fts(conn):
+        conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (entry_id,))
+    return cur.rowcount
+
+
+def _prune(conn: sqlite3.Connection, project: str, keep_id: int) -> None:
+    """Keep at most KB_MAX_ENTRIES per project: drop open_issue, then suggested, then the
+    least-used / oldest entries first. The entry just written is never pruned."""
+    over = conn.execute("SELECT COUNT(*) FROM kb WHERE project = ?", (project,)).fetchone()[0] - config.KB_MAX_ENTRIES
+    if over <= 0:
+        return
+    victims = conn.execute(
+        "SELECT id FROM kb WHERE project = ? AND id != ? ORDER BY CASE status WHEN 'verified' THEN 3 "
+        "WHEN 'suggested' THEN 2 ELSE 1 END, hits, updated LIMIT ?", (project, keep_id, over)).fetchall()
+    for row in victims:
+        _remove(conn, row["id"])
 
 
 def _public(row: sqlite3.Row) -> dict:
     data = dict(row)
     data.pop("norm", None)
+    data.pop("norm_hash", None)
     data["patch_blocks"] = json.loads(data["patch_blocks"]) if data.get("patch_blocks") else []
     return data
 
@@ -100,7 +211,7 @@ def similarity(a: str, b: str) -> float:
 
 def search(project: str, signature: str, limit: int = 3, min_score: float = 0.4) -> list[dict]:
     with closing(_conn(project)) as conn:
-        rows = conn.execute("SELECT * FROM kb WHERE project = ?", (project,)).fetchall()
+        rows = _candidates(conn, project, signature)
     scored = []
     for row in rows:
         score = similarity(signature, row["signature"])
@@ -132,7 +243,7 @@ def record(project: str, signature: str, problem: str, category: str = "", fix_t
     now = store.now()
     blocks = json.dumps(patch_blocks or [])
     with closing(_conn(project)) as conn:
-        existing = conn.execute("SELECT * FROM kb WHERE project = ?", (project,)).fetchall()
+        existing = _candidates(conn, project, signature)
         match = next((r for r in existing if similarity(signature, r["signature"]) >= 0.95), None)
         if match:
             if _RANK[status] >= _RANK[match["status"]]:
@@ -142,12 +253,16 @@ def record(project: str, signature: str, problem: str, category: str = "", fix_t
                     (problem[:200], category, fix_text, patch_file, blocks, status, link or match["link"], now, match["id"]))
             entry_id = match["id"]
         else:
+            norm = normalize(signature)
             cur = conn.execute(
-                "INSERT INTO kb (project, signature, norm, problem, category, fix_text, patch_file, "
-                "patch_blocks, status, link, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (project, signature, normalize(signature), problem[:200], category, fix_text,
+                "INSERT INTO kb (project, signature, norm, norm_hash, problem, category, fix_text, "
+                "patch_file, patch_blocks, status, link, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (project, signature, norm, _hash(norm), problem[:200], category, fix_text,
                  patch_file, blocks, status, link, now, now))
             entry_id = cur.lastrowid
+            if _has_fts(conn):
+                _fts_put(conn, entry_id, norm)
+            _prune(conn, project, entry_id)
         conn.commit()
         return _public(conn.execute("SELECT * FROM kb WHERE id = ?", (entry_id,)).fetchone())
 
@@ -205,7 +320,7 @@ def list_entries(project: str = "") -> list[dict]:
 
 def delete(entry_id: int, project: str = "") -> None:
     with closing(_conn(project)) as conn:
-        cur = conn.execute("DELETE FROM kb WHERE id = ?", (entry_id,))
+        removed = _remove(conn, entry_id)
         conn.commit()
-    if cur.rowcount == 0:
+    if removed == 0:
         raise AppError(f"Knowledge-base entry {entry_id} not found.")

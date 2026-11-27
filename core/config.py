@@ -78,6 +78,10 @@ MAX_RUNS = int(_get("MAX_RUNS", default="30"))
 MAX_LOG_CHARS = int(_get("MAX_LOG_CHARS", default="20000000"))
 # Minimum similarity (0-1) for a knowledge-base entry to be reused without calling the LLM.
 KB_MATCH_THRESHOLD = float(_get("KB_MATCH_THRESHOLD", default="0.8"))
+# Max knowledge-base entries per project; the least useful are pruned when exceeded.
+KB_MAX_ENTRIES = int(_get("KB_MAX_ENTRIES", default="5000"))
+# A CI rerun (GitHub Actions) that has not produced a log after this many seconds is abandoned.
+CI_TIMEOUT_S = int(_get("CI_TIMEOUT_S", default="1800"))
 # Max provide_info rounds before warning the user (soft cap; overridable with force_continue).
 MAX_INFO_ROUNDS = int(_get("MAX_INFO_ROUNDS", default="3"))
 # Absolute max provide_info rounds (hard cap); auto-drafts an issue and cannot be overridden.

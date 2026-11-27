@@ -1,16 +1,20 @@
 """Service layer shared by the Flask UI and the MCP server.
 
 Flow: submit_log (parse, no LLM) -> analyse_failure (KB first, LLM only on a miss) ->
-generate_patch -> [rerun log] -> draft/create PR or issue (human approval required).
+generate_patch -> [rerun log: uploaded, or produced by a GitHub Actions run on a fix branch] ->
+draft/create PR or issue (human approval required).
 """
 import os
+from datetime import datetime, timezone
 
 from core import config, extract, github, kb, locator, parsers, patcher, projects, store
 from core.classifier import classify
-from core.errors import AppError
+from core.errors import AppError, GitHubError
 
 MAX_ATTEMPTS = 2
+MAX_CI_STARTS = 3          # CI runs dispatched per case, including abandoned ones
 SOURCES = ("upload", "github_actions")
+RERUN_BRANCH_PREFIX = "log-analyser/"     # fix branches pushed by start_ci_rerun
 META_KEYS = ("run_url", "run_number", "workflow", "branch", "sha", "artifact", "repo")
 
 
@@ -21,8 +25,8 @@ def list_projects() -> list[dict]:
 
 
 def add_project(name: str, path: str = "", log_format: str = "auto", github_repo: str = "",
-                domain_hint: str = "") -> dict:
-    return projects.add(name, path, log_format, github_repo, domain_hint)
+                domain_hint: str = "", ci_workflow: str = "", ci_artifact: str = "") -> dict:
+    return projects.add(name, path, log_format, github_repo, domain_hint, ci_workflow, ci_artifact)
 
 
 def remove_project(name: str) -> None:
@@ -54,12 +58,22 @@ def _stamped(name: str, created: str) -> str:
     return f"{stem}_{created[:19].replace('T', '_').replace(':', '-')}{ext}"
 
 
+def _rerun_case_of(branch: str) -> str:
+    """Id of the case whose CI rerun used *branch* (current or an earlier, deleted one), else ''."""
+    for case in store.list_all("cases"):
+        if branch == (case.get("ci") or {}).get("branch") or branch in case.get("ci_old_branches", []):
+            return case["id"]
+    return ""
+
+
 def submit_log(project: str, log_text: str, name: str = "log", source: str = "upload",
                meta: dict | None = None) -> dict:
     """Parse a log into per-test results. Deterministic; never calls the LLM.
 
     source is "upload" (a person) or "github_actions" (the CI job). CI logs get the UTC
     date/time added to their name so repeated runs of the same file stay distinguishable.
+    A CI log from a log-analyser/* fix branch is tagged origin="ci_rerun" (and linked to its case
+    as rerun_of): it belongs to a patch verification, so it must not be analysed as a new failure.
     """
     if source not in SOURCES:
         raise AppError("Unknown log source.")
@@ -81,7 +95,11 @@ def submit_log(project: str, log_text: str, name: str = "log", source: str = "up
         name = _stamped(name[:90], created)
     run = {"id": store.new_id(), "project": project, "name": name[:120], "created": created,
            "format": parsed["format"], "counts": parsed["counts"], "tests": parsed["tests"],
-           "source": source, "meta": clean_meta}
+           "source": source, "meta": clean_meta, "origin": "ci", "rerun_of": ""}
+    if source == "github_actions" and clean_meta.get("branch", "").startswith(RERUN_BRANCH_PREFIX):
+        run["origin"], run["rerun_of"] = "ci_rerun", _rerun_case_of(clean_meta["branch"])
+    elif source == "upload":
+        run["origin"] = "upload"
     store.save("runs", run)
     return _run_view(run)
 
@@ -95,6 +113,7 @@ def list_runs(project: str = "") -> list[dict]:
     runs = store.list_all("runs")
     return [{**{k: r[k] for k in ("id", "project", "name", "created", "format", "counts")},
              "source": r.get("source", "upload"), "meta": r.get("meta", {}),
+             "origin": r.get("origin", "upload"), "rerun_of": r.get("rerun_of", ""),
              "analysed": sum(1 for t in r["tests"] if t.get("case_id"))}
             for r in runs if not project or r["project"] == project]
 
@@ -118,13 +137,17 @@ def capabilities(case: dict) -> dict:
     target_ok = bool(root and target) and _is_file(root, target)
     confident = not cls.get("needs_info", True)
     rerun = case.get("rerun") or {}
-    repo = projects.github_repo_of(_project_or_empty(case))
+    proj = _project_or_empty(case)
+    repo = projects.github_repo_of(proj)
     return {
         "mode": "repo" if root else "generic",
         "can_patch": bool(target_ok and confident),
         "can_issue": bool((cls.get("category") == "product_bug" and confident)
                           or rerun.get("status") == "failed"),
         "can_rerun": bool(case.get("patch")),
+        "can_ci_rerun": bool(case.get("patch") and proj.get("ci_workflow") and github.configured(repo)
+                             and rerun.get("status") not in ("running", "passed")
+                             and case.get("ci_starts", 0) < MAX_CI_STARTS),
         "github_configured": github.configured(repo),
         "github_repo": repo,
     }
@@ -174,7 +197,8 @@ def _public(case: dict) -> dict:
     out["kb_hints"] = [{k: h[k] for k in ("id", "problem", "status", "score")} for h in case.get("kb_hints", [])]
     if case.get("patch"):
         out["patch"] = {"file": case["patch"]["file"], "diff": case["patch"]["diff"],
-                        "from_kb": bool(case["patch"].get("from_kb"))}
+                        "from_kb": bool(case["patch"].get("from_kb")),
+                        "warnings": case["patch"].get("warnings", [])}
     out["capabilities"] = capabilities(case)
     return out
 
@@ -210,6 +234,10 @@ def _replay_from_kb(case: dict, root, entry: dict) -> bool:
 def analyse_failure(run_id: str, test_id: str) -> dict:
     """Analyse one failed test. Skipped/passed tests are rejected on purpose."""
     run = store.load("runs", run_id)
+    if run.get("origin") == "ci_rerun":
+        of = f" of case {run['rerun_of']}" if run.get("rerun_of") else ""
+        raise AppError(f"This log is a CI rerun{of} (branch {run['meta'].get('branch', '')}), not a new "
+                       "failure. Its result is handled by that case; upload the log yourself to analyse it anyway.")
     test = next((t for t in run["tests"] if t["id"] == test_id), None)
     if not test:
         raise AppError("Test not found in this run.")
@@ -301,6 +329,9 @@ def generate_patch(case_id: str, notes: str = "") -> dict:
     if not capabilities(case)["can_patch"]:
         raise AppError("Patch generation needs a confident diagnosis and a target file inside the "
                        "project repository (generic mode has no patch generation).")
+    if (case.get("rerun") or {}).get("status") == "running":
+        raise AppError("A CI rerun is in progress for this patch; wait for it to finish.")
+    _drop_ci_branch(case)                  # a new patch invalidates any earlier fix branch
     root = _root(case)
     # Normalise target_file: LLM may return a short package path or bare filename
     target = _resolve_target_file(root, case["classification"]["target_file"])
@@ -312,13 +343,26 @@ def generate_patch(case_id: str, notes: str = "") -> dict:
     return _public(case)
 
 
-# ── rerun (manual log today; Jenkins feeds the same function later) ──
+# ── rerun (uploaded log, or a GitHub Actions run that feeds the same function) ──
+
+def _drop_ci_branch(case: dict) -> None:
+    """Delete the fix branch of an earlier CI rerun (best effort) and forget it."""
+    ci = case.pop("ci", None)
+    if ci and ci.get("run_url"):
+        case["ci_last_run"] = ci["run_url"]       # keep the link so the run can still be found in the UI
+    if ci and ci.get("branch"):
+        # remembered so a log that still arrives from this branch is recognised as a rerun
+        case["ci_old_branches"] = (case.get("ci_old_branches", []) + [ci["branch"]])[-10:]
+        github.delete_branch(projects.github_repo_of(_project_or_empty(case)), ci["branch"])
+
 
 def submit_rerun(case_id: str, log_text: str) -> dict:
     """Feed the log of a rerun with the patch applied. Passed -> verified; failed -> re-analyse."""
     case = store.load("cases", case_id)
     if not case.get("patch"):
         raise AppError("Generate a patch before submitting a rerun log.")
+    if (case.get("rerun") or {}).get("status") == "running":
+        raise AppError("A CI rerun is in progress for this patch; wait for it to finish.")
     proj = projects.get(case["project"])
     parsed = parsers.parse(log_text, proj.get("log_format", "auto"), case["name"])
     match = next((t for t in parsed["tests"] if t["id"] == case["test_id"]), None)
@@ -334,6 +378,7 @@ def submit_rerun(case_id: str, log_text: str) -> dict:
         raise AppError("The test was skipped in the rerun, so it proves nothing.")
     else:
         exhausted = attempts >= MAX_ATTEMPTS
+        _drop_ci_branch(case)              # the fix did not work: do not leave its branch behind
         case["rerun"] = {"status": "failed", "attempts": attempts, "exhausted": exhausted}
         case["info"].append({"question": "Rerun with the proposed patch failed",
                              "text": match["log"][:config.MAX_INFO_CHARS], "at": store.now()})
@@ -354,11 +399,95 @@ def submit_rerun(case_id: str, log_text: str) -> dict:
     return _public(case)
 
 
+def start_ci_rerun(case_id: str, approved: bool) -> dict:
+    """Push the patch to a fix branch and run the project's workflow on it (needs approval).
+
+    The workflow must be `workflow_dispatch`-enabled, run only the failing test and upload its log
+    as the project's `ci_artifact`. poll_ci_rerun later feeds that log into submit_rerun. With
+    GITHUB_DRY_RUN nothing is pushed and the case stays "pending" so a log can be uploaded instead.
+    """
+    if approved is not True:
+        raise AppError("Running the patch in CI requires explicit approval (approved=true).")
+    case = store.load("cases", case_id)
+    if not case.get("patch"):
+        raise AppError("Generate a patch before running it in CI.")
+    caps = capabilities(case)
+    if not caps["can_ci_rerun"]:
+        raise AppError("A CI rerun is not available: it needs a patch, a project ci_workflow, a configured "
+                       "GitHub repository, no run already in progress or passed, and CI runs left for this case.")
+    repo, patch, proj = caps["github_repo"], case["patch"], _project_or_empty(case)
+    attempts = (case.get("rerun") or {}).get("attempts", 0)
+    pushed = github.push_branch(repo, patch["file"], patch["new_content"],
+                                f"Verify fix for {case['name']}: {patch['file']}"[:120])
+    if pushed["dry_run"]:
+        case["rerun"] = {"status": "pending", "attempts": attempts, "dry_run": True,
+                         "note": "Dry run: no branch was pushed and no workflow was started. "
+                                 "Upload the rerun log instead."}
+        store.save("cases", case)
+        return _public(case)
+    branch = pushed["branch"]
+    try:
+        github.dispatch_workflow(repo, proj["ci_workflow"], branch,
+                                 {"test_id": case["test_id"][:200], "case_id": case["id"]})
+    except GitHubError:
+        github.delete_branch(repo, branch)
+        raise
+    case["ci"] = {"branch": branch, "workflow": proj["ci_workflow"], "run_url": ""}
+    case["ci_starts"] = case.get("ci_starts", 0) + 1
+    case["rerun"] = {"status": "running", "attempts": attempts, "started": store.now()}
+    store.save("cases", case)
+    return _public(case)
+
+
+def _abandon_ci(case: dict, message: str) -> dict:
+    """Give up on a CI run: remove its branch and go back to a patch that can be rerun by upload."""
+    attempts = (case.get("rerun") or {}).get("attempts", 0)
+    _drop_ci_branch(case)
+    case["rerun"] = {"status": "pending", "attempts": attempts, "note": message}
+    store.save("cases", case)
+    return _public(case)
+
+
+def poll_ci_rerun(case_id: str) -> dict:
+    """Check a running CI rerun. When the run has finished, its log goes through submit_rerun."""
+    case = store.load("cases", case_id)
+    rerun = case.get("rerun") or {}
+    if rerun.get("status") != "running":
+        return _public(case)
+    repo = projects.github_repo_of(_project_or_empty(case))
+    ci = case["ci"]
+    started = datetime.fromisoformat(rerun["started"])
+    expired = (datetime.now(timezone.utc) - started).total_seconds() > config.CI_TIMEOUT_S
+    run = github.find_run(repo, ci["workflow"], ci["branch"])
+    if run:
+        ci["run_url"] = run["url"]
+    if not run or run["status"] != "completed":
+        if expired:
+            return _abandon_ci(case, f"The CI run did not finish within {config.CI_TIMEOUT_S}s and was abandoned.")
+        store.save("cases", case)
+        return _public(case)
+    try:
+        log_text = github.download_artifact(repo, run["id"], _project_or_empty(case)["ci_artifact"])
+    except GitHubError as exc:
+        return _abandon_ci(case, f"The CI run ended ({run['conclusion'] or 'no conclusion'}) but its log "
+                                 f"could not be read: {exc}")
+    case["rerun"] = {"status": "pending", "attempts": rerun["attempts"]}
+    store.save("cases", case)
+    try:
+        return submit_rerun(case_id, log_text)
+    except AppError as exc:
+        return _abandon_ci(store.load("cases", case_id), f"The CI log could not be used: {exc}")
+
+
 # ── knowledge base ───────────────────────────────────────────────────
 
 def _save_kb(case: dict, status: str, link: str = "") -> dict:
     cls = case["classification"]
     patch = case.get("patch") or {}
+    if status == "verified" and patch.get("warnings"):
+        # A passing rerun does not prove a fix that rewrote an assertion: keep it as a suggestion,
+        # which is never replayed automatically.
+        status = "suggested"
     return kb.record(case["project"], case["signature"], (cls["summary"] or case["signature"])[:200],
                      cls["category"], cls["fix_suggestion"], status, patch.get("file", ""),
                      patch.get("blocks"), link)
@@ -466,8 +595,13 @@ def create_pr(case_id: str, approved: bool) -> dict:
     if not draft or not patch:
         raise AppError("Generate a patch and draft the pull request first.")
     repo = projects.github_repo_of(_project_or_empty(case))
-    result = github.create_pull_request(repo, draft["title"], draft["body"], patch["file"],
-                                        patch["new_content"], draft["commit_message"])
+    branch = (case.get("ci") or {}).get("branch")
+    if branch and (case.get("rerun") or {}).get("status") == "passed":
+        # The fix branch already exists and its tests passed in CI: open the PR from it.
+        result = github.open_pull_request(repo, branch, draft["title"], draft["body"])
+    else:
+        result = github.create_pull_request(repo, draft["title"], draft["body"], patch["file"],
+                                            patch["new_content"], draft["commit_message"])
     case["published"].append({"type": "pull_request", **result})
     store.save("cases", case)
     return {"published": result, "case": _public(case)}

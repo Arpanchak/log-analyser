@@ -24,9 +24,12 @@ Diagrams: [`docs/flow-diagram.md`](docs/flow-diagram.md) · Context for agents: 
    added as evidence and the analysis re-runs. A timeout without a stated *waiting_on* is capped at
    0.4 confidence and forces follow-up questions.
 5. **Patch** (repo mode only): the model emits OLD/NEW blocks that must match the file exactly; the diff is built locally.
-6. **Rerun**: upload the log of a rerun with the patch applied.
-   - **Passed** → fix saved as *verified* in the KB; PR can be drafted.
-   - **Failed** → re-analysed with the new log; after 2 attempts an issue is offered.
+6. **Rerun**: either upload the log of a rerun with the patch applied, or (project has a `ci_workflow`)
+   click **Run patch in CI** — after your confirmation the patch is pushed to a `log-analyser/fix-*`
+   branch and the project's GitHub Actions workflow is dispatched on it; the page polls the run, downloads the
+   log artifact and feeds it through the same rerun logic (see [CI rerun](#-ci-rerun-github-actions)).
+   - **Passed** → fix saved as *verified* in the KB; PR can be drafted (opened from the already-tested branch).
+   - **Failed** → fix branch deleted, re-analysed with the new log; after 2 attempts an issue is offered.
 7. **Approval gate**: drafts never publish. `create_issue` / `create_pr` require `approved=true`.
 
 | Mode | When | Capabilities |
@@ -166,6 +169,60 @@ Copy `.env.example` to `.env` and edit the values below.
 | `GITHUB_DRY_RUN` | `true` | `true` → never call GitHub write APIs; returns placeholder URLs |
 | `CONFIDENCE_THRESHOLD` | `0.6` | Minimum confidence to skip follow-up questions |
 | `KB_MATCH_THRESHOLD` | `0.8` | Minimum similarity for a KB fix to be reused without LLM |
+| `KB_MAX_ENTRIES` | `5000` | Per-project KB cap; open issues, then suggestions, then least-used entries are pruned first |
+| `CI_TIMEOUT_S` | `1800` | A CI rerun with no finished run after this long is abandoned (branch deleted) |
+
+### Knowledge-base search at scale
+
+Each project has its own SQLite file. Up to 200 entries the whole project KB is scored (exact). Above
+that, an indexed hash of the normalised signature plus an SQLite FTS5 (BM25) query selects at most 50
+candidates, and only those are re-ranked with the existing Jaccard score, so lookup cost stays bounded.
+Without FTS5 in the SQLite build it falls back to the full scan. Older databases are migrated on first open.
+Auto-replay rules are unchanged (verified + stored patch + score ≥ `KB_MATCH_THRESHOLD`).
+
+## 🚀 CI rerun (GitHub Actions)
+
+Per project set `ci_workflow` (workflow file name, e.g. `rerun.yml`) and optionally `ci_artifact`
+(default `rerun-log`) when adding it. `GITHUB_TOKEN` additionally needs **Actions: write** (plus Contents and
+Pull requests write). With `GITHUB_DRY_RUN=true` nothing is pushed or dispatched and the case falls back to log upload.
+
+The workflow must exist on the repository's default branch, accept `workflow_dispatch` inputs, run only the
+failing test on the fix branch and upload its log:
+
+```yaml
+# .github/workflows/rerun.yml
+name: rerun
+on:
+  workflow_dispatch:
+    inputs:
+      test_id: { description: "Test to rerun", required: true }
+      case_id: { description: "Log Analyser case", required: false }
+permissions:
+  contents: read            # no secrets, read-only: this runs generated code
+jobs:
+  rerun:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -r requirements.txt pytest
+      - run: pytest "${{ inputs.test_id }}" -v 2>&1 | tee rerun.log
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: rerun-log, path: rerun.log }
+```
+
+Safety: starting a run needs explicit approval (UI confirmation / `approved=true`), runs per case are capped at 3,
+and a branch is only deleted if it was created by this tool (`log-analyser/…`).
+
+
+**Telling reruns from real failures.** If CI posts a log to `/api/runs` from a `log-analyser/*` branch (for
+example when your normal CI also runs on fix branches), the run is tagged `origin: "ci_rerun"` and linked to its
+case (`rerun_of`, remembered even after the branch is deleted). It shows a **CI rerun** badge, has no Analyse
+buttons, and `analyse_failure` refuses it, so a patch verification is never triaged as a new failure. A person's
+upload is never blocked. Better still, exclude `log-analyser/**` from your normal CI `push` branches so only the
+rerun workflow runs on fix branches (ocs-quota's `ci.yml` does this).
+
 
 > A `401` / "Error while calling Bob's backend service" from `bob` means the key is expired or invalid; create a new one in the Bob IDE.
 
@@ -186,7 +243,7 @@ Register the server in your MCP client config:
 ```
 
 **Available tools:** `list_projects`, `add_project`, `submit_log`, `get_run`, `analyse_failure`,
-`provide_info`, `get_case`, `generate_patch`, `submit_rerun`, `draft_issue`, `create_issue`,
+`provide_info`, `get_case`, `generate_patch`, `submit_rerun`, `start_ci_rerun`, `check_ci_rerun`, `draft_issue`, `create_issue`,
 `draft_pull_request`, `create_pull_request`, `kb_search`
 
 Errors are returned as `{"error": "..."}` (never as 500s).
