@@ -17,7 +17,7 @@ Diagrams: `docs/flow-diagram.md`. User docs: `README.md`.
 | Path | Role |
 |---|---|
 | `app.py` | Flask JSON API + `templates/index.html` (light-theme SPA, 3 tabs) |
-| `mcp_server.py` | 16 MCP tools (v2 API: `from mcp.server.mcpserver import MCPServer`, `@mcp.tool()`) |
+| `mcp_server.py` | 17 MCP tools (v2 API: `from mcp.server.mcpserver import MCPServer`, `@mcp.tool()`) |
 | `run.py` | Container entrypoint: gunicorn (:5000) + MCP streamable-http (:8001/mcp). Linux only |
 | `core/service.py` | All orchestration; the only layer web/MCP call |
 | `core/projects.py` | Registry in `DATA_DIR/projects.json`; paths must stay inside `PROJECTS_ROOT` |
@@ -29,7 +29,8 @@ Diagrams: `docs/flow-diagram.md`. User docs: `README.md`.
 | `core/kb.py` | SQLite KB (`DATA_DIR/<project>/knowledge.db`), Jaccard similarity on normalised signatures; above 200 entries `norm_hash` + FTS5/BM25 pick ≤50 candidates to re-rank; `KB_MAX_ENTRIES` pruning |
 | `core/github.py` | REST client; every function takes `repo` first; dry-run support. `push_branch`/`open_pull_request` (split of PR creation), `dispatch_workflow`/`find_run`/`download_artifact`/`delete_branch` for CI reruns |
 | `core/store.py` | JSON store for `runs` (max 30) and `cases` (max 200) |
-| `core/llm.py` | The only entry point for LLM calls (`chat()`); dispatches on `LLM_BACKEND` |
+| `core/llm.py` | The only entry point for LLM calls (`chat()`); dispatches on `LLM_BACKEND` (`bob_shell` default, `watsonx`, `http`) |
+| `core/llm_watsonx.py` | watsonx.ai backend (`ibm-watsonx-ai` `ModelInference.chat`); lazy, thread-safe shared client; needs `WATSONX_API_KEY` + `WATSONX_PROJECT_ID` |
 | `core/llm_bob.py` | Default backend: runs the `bob` CLI (like the original project). Prompt on stdin, `--mode ask`, empty workspace `DATA_DIR/bob-workspace`, key from `BOBSHELL_API_KEY` |
 | `projects/demo-shop/` | Demo repo with a double-discount bug in `shop/pricing.py` |
 | `samples/` | Demo logs (pytest, JUnit XML, shell, go) |
@@ -57,6 +58,14 @@ Tests need no network, LLM or GitHub: `tests/conftest.py` isolates `DATA_DIR`/`P
   MCP tools return `{"error": ...}`. Do not let those escape as 500s.
 - UI renders with `textContent` / DOM building only. Never use `innerHTML` with log or LLM text.
 - Config comes from `core/config.py` (parses `.env` itself; `LLM_*` or `BOB_*` names).
+- `core/config.py` also reads `WATSONX_*` (watsonx.ai backend) and `ANALYSE_WORKERS`.
+- The active LLM backend is `llm.active_backend()`: the UI override (`DATA_DIR/llm-backend.json`, set via `POST /api/llm-backend`)
+  or else `config.LLM_BACKEND`. Never read `config.LLM_BACKEND` directly to pick a backend. Cases record `llm: {backend, model}`.
+
+- `service.analyse_run` (MCP `analyse_all_failures`) analyses a run's failed tests in parallel (`ANALYSE_WORKERS` threads, max 20).
+  Code that read-modify-writes a run/case file while analyses may run must use `store.update` (per-object lock file), never
+  load + save. Every LLM backend must be thread-safe.
+
 
 ## Safety rules (do not weaken)
 

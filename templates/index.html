@@ -124,6 +124,7 @@ a{color:var(--cy);text-decoration:none}
 .status-pill.warn{background:var(--wa-bg);color:var(--wa2);border:1px solid var(--wa-bd)}
 .status-pill.warn .dot{background:var(--wa2)}
 .status-pill.busy{background:var(--ind-bg);color:var(--ind2);border:1px solid var(--ind-bd)}
+.llm-sel{width:auto;max-width:210px;font-size:10.5px;font-weight:600;padding:4px 24px 4px 10px;border-radius:999px}
 .spinner{width:8px;height:8px;border:1.5px solid rgba(212,176,106,.3);border-top-color:var(--ind);border-radius:50%;animation:spin .6s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes pulseGreen{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(79,209,181,.5)}50%{opacity:.5;box-shadow:0 0 0 4px rgba(79,209,181,0)}}
@@ -220,6 +221,8 @@ a{color:var(--cy);text-decoration:none}
 .ch-ico.o svg{stroke:var(--wa2)}
 .ch-r{margin-left:auto;display:flex;align-items:center;gap:7px}
 .ch-meta{font-size:10px;color:var(--tx3)}
+.case-nav{display:inline-flex;align-items:center;gap:6px}
+.case-nav.hid{display:none}
 .ch-trend{font-size:10px;font-weight:700}
 .ch-trend.up{color:var(--ok2)}
 .ch-trend.dn{color:var(--er2)}
@@ -777,6 +780,7 @@ html[data-theme="light"] .hh-orb::before{background:radial-gradient(circle,rgba(
       <svg class="ic-moon" viewBox="0 0 18 18"><path d="M15.5 10.3A6.5 6.5 0 117.7 2.5a5.2 5.2 0 007.8 7.8z"/></svg>
     </button>
     <span class="status-pill" id="p-llm"><span class="dot"></span><span id="p-llm-t">LLM</span></span>
+    <select id="llm-sel" class="llm-sel" title="LLM backend used for analysis" aria-label="LLM backend"></select>
     <span class="status-pill" id="p-gh"><span class="dot"></span><span id="p-gh-t">GitHub</span></span>
     <span class="status-pill" id="p-busy" style="display:none;background:var(--ind-bg);color:var(--ind2);border:1px solid var(--ind-bd)"><span class="spinner"></span><span id="p-busy-t">Working…</span></span>
   </div>
@@ -1094,6 +1098,11 @@ html[data-theme="light"] .hh-orb::before{background:radial-gradient(circle,rgba(
             <div class="ch-ico v"><svg viewBox="0 0 18 18"><path d="M9 1v4M9 13v4M1 9h4M13 9h4"/><circle cx="9" cy="9" r="3"/></svg></div>
             <h2>Diagnosis</h2>
             <span class="ch-r">
+              <span class="case-nav hid" id="case-nav">
+                <button class="b-sec btn-xs" id="case-prev" title="Previous analysis" aria-label="Previous analysis">&#9664;</button>
+                <span class="mt" id="case-pos" style="font-size:11px"></span>
+                <button class="b-sec btn-xs" id="case-next" title="Next analysis" aria-label="Next analysis">&#9654;</button>
+              </span>
               <span class="status-pill" id="r-src" style="border:1px solid var(--bd2)"></span>
               <span class="mt ch-meta" id="c-name"></span>
             </span>
@@ -1554,13 +1563,26 @@ $('recent-toggle').onclick=()=>coll('recent',loadRecentRuns);
 function hideCards(){['case-card','patch-card','draft-card'].forEach(id=>$(id).classList.add('hid'))}
 
 /* ══ Status ════════════════════════════════════════════════════ */
+function renderBackendSelect(s){
+  const sel=$('llm-sel');sel.replaceChildren();
+  const envLabel=((s.llm_backends||[]).find(b=>b.id===s.llm_env_backend)||{}).label||s.llm_env_backend;
+  const d=mk('option','.env default ('+envLabel+')');d.value='default';sel.appendChild(d);
+  (s.llm_backends||[]).forEach(b=>{
+    const o=mk('option',b.label+(b.model?' · '+b.model:'')+(b.configured?'':' (not configured)'));
+    o.value=b.id;o.disabled=!b.configured;if(b.hint)o.title=b.hint;sel.appendChild(o)});
+  sel.value=s.llm_overridden?s.llm_backend:'default';
+  sel.onchange=async()=>{
+    try{showErr(null);await api('POST','/api/llm-backend',{backend:sel.value});await loadStatus()}
+    catch(e){showErr(e);await loadStatus()}}}
 async function loadStatus(){
   try{
     const s=await api('GET','/api/status');
     const llmOk=s.llm_configured,ghOk=s.github_token;
     const pl=$('p-llm'),pg=$('p-gh');
     pl.className='status-pill '+(llmOk?'ok':'off');pl.querySelector('.dot').className='dot';
-    $('p-llm-t').textContent=s.llm_backend||'LLM';
+    $('p-llm-t').textContent=(s.llm_backend_label||s.llm_backend||'LLM')+(s.llm_model?' · '+s.llm_model:'');
+    pl.title=llmOk?'Active LLM backend'+(s.llm_overridden?' (chosen in the UI; .env says '+s.llm_env_backend+')':' (from .env)'):'The active backend is not configured';
+    renderBackendSelect(s);
     pg.className='status-pill '+(ghOk?'ok':'warn');pg.querySelector('.dot').className='dot';
     $('p-gh-t').textContent='GitHub'+(s.github_dry_run?' (dry)':'');
     $('sf-llm').style.background=llmOk?'var(--ok2)':'var(--er2)';
@@ -1763,14 +1785,29 @@ $('btn-analyse-sel').onclick=async()=>{
   $('btn-stop-batch').style.display='none';$('btn-analyse-sel').disabled=false;if(current)renderCase(current)};
 
 /* ══ Case ══════════════════════════════════════════════════════ */
+/* previous / next analysis: walks the analysed tests of the open run without pressing Analyse again */
+function analysedTests(){return run?run.tests.filter(t=>t.case_id):[]}
+function updateCaseNav(){
+  const list=analysedTests(),i=current?list.findIndex(t=>t.case_id===current.id):-1;
+  $('case-nav').classList.toggle('hid',list.length<2||i<0);
+  $('case-pos').textContent=(i+1)+' / '+list.length;
+  $('case-prev').disabled=i<=0;$('case-next').disabled=i<0||i>=list.length-1}
+async function gotoCase(delta){
+  const list=analysedTests(),i=current?list.findIndex(t=>t.case_id===current.id):-1,j=i+delta;
+  if(i<0||j<0||j>=list.length)return;
+  showErr(null);
+  try{renderCase(await api('GET','/api/case/'+list[j].case_id))}catch(e){showErr(e)}}
+$('case-prev').onclick=()=>gotoCase(-1);
+$('case-next').onclick=()=>gotoCase(1);
+
 function renderCase(c){
-  current=c;const k=c.classification,caps=c.capabilities;
+  current=c;const k=c.classification,caps=c.capabilities;updateCaseNav();
   $('case-card').classList.remove('hid');$('c-name').textContent='· '+c.name;
   const cat=$('r-cat');cat.textContent=k.category;cat.className='chip '+k.category;
   $('r-bar').style.width=Math.round(k.confidence*100)+'%';$('r-conf').textContent=Math.round(k.confidence*100)+'%';
   const src=$('r-src');
   if(c.source==='kb'){src.textContent='⚡ KB (no LLM)';src.style.background='var(--ok-bg)';src.style.color='var(--ok2)';src.style.borderColor='var(--ok-bd)'}
-  else{src.textContent='🤖 LLM analysis';src.style.background='';src.style.color='var(--tx3)';src.style.borderColor='var(--bd2)'}
+  else{const m=c.llm||{};src.textContent='🤖 LLM analysis'+(m.backend?' · '+m.backend+(m.model?' · '+m.model:''):'');src.style.background='';src.style.color='var(--tx3)';src.style.borderColor='var(--bd2)'}
   const hints=$('kbhints');hints.replaceChildren();
   if(c.kb_hints&&c.kb_hints.length&&c.source!=='kb'){
     const box=mk('div','','kb-hint');box.appendChild(mk('strong','Similar known problems: '));

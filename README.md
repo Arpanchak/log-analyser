@@ -47,6 +47,27 @@ Diagrams: [`docs/flow-diagram.md`](docs/flow-diagram.md) · Context for agents: 
 | Docker + Docker Compose | Not needed | ✅ Required |
 | Bob Shell CLI + `BOBSHELL_API_KEY` | ✅ `bob` on PATH (bob 2.x) | Installed in the image; only the key is needed |
 | GitHub token | Optional | Optional |
+| `ibm-watsonx-ai` + watsonx.ai credentials | Only for `LLM_BACKEND=watsonx` | Installed from `requirements.txt` |
+
+### LLM backends
+
+`LLM_BACKEND` in `.env` is the default. The header dropdown in the web UI overrides it for all processes (web workers and
+the MCP server) until you pick **.env default** again. The choice is stored in `DATA_DIR/llm-backend.json`, survives restarts,
+and only configured backends can be selected. The header pill shows the active backend and model, and each analysis records
+the backend and model that produced it. The UI has no authentication, so anyone who can open it can switch the backend.
+
+| `LLM_BACKEND` | Needs | Notes |
+|---|---|---|
+| `bob_shell` (default) | `BOBSHELL_API_KEY`, `bob` CLI | One CLI process per call; ignores `max_tokens`/`temperature` |
+| `watsonx` | `WATSONX_API_KEY`, `WATSONX_PROJECT_ID`, `WATSONX_URL` (region endpoint), `WATSONX_MODEL_ID` | `ibm-watsonx-ai` SDK; honours `max_tokens`/`temperature` |
+| `http` | `LLM_API_KEY`, `LLM_API_BASE` | Any OpenAI-compatible endpoint |
+
+### Parallel analysis
+
+The MCP tool `analyse_all_failures(run_id, batch_size=0)` analyses all failed tests of a run concurrently
+(`batch_size` 0 = `ANALYSE_WORKERS`, default 5, max 20). Knowledge-base hits and already-analysed tests need no LLM call, and
+one failing test never aborts the rest. Keep `ANALYSE_WORKERS` within your LLM plan's rate limit
+(watsonx.ai Lite: 2 requests/s; Essentials/Standard: 8).
 
 ---
 

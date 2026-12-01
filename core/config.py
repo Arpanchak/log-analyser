@@ -1,4 +1,4 @@
-"""Central configuration. Reads `.env` once (real environment variables win)."""
+﻿"""Central configuration. Reads `.env` once (real environment variables win)."""
 import os
 from pathlib import Path
 
@@ -40,13 +40,13 @@ def _bool(name: str, default: bool = False) -> bool:
     return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
 
 
-# ── LLM backend: bob_shell (Bob CLI subprocess, default) or http (OpenAI-compatible endpoint) ──
+# â”€â”€ LLM backend: bob_shell (Bob CLI subprocess, default), watsonx (watsonx.ai SDK) or http (OpenAI-compatible) â”€â”€
 LLM_BACKEND = _get("LLM_BACKEND", default="bob_shell")
 BOBSHELL_API_KEY = _get("BOBSHELL_API_KEY")
 BOB_SHELL_MODEL = _get("BOB_SHELL_MODEL", default="premium-ide")   # bob 1.x only
 BOB_SHELL_MODE = _get("BOB_SHELL_MODE")                            # default "ask": no file access
 
-# ── HTTP backend (LLM_BACKEND=http) ──────────────────────────────────
+# â”€â”€ HTTP backend (LLM_BACKEND=http) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # LLM_* names win; BOB_* names are accepted so an existing .env can be reused.
 LLM_API_KEY = _get("LLM_API_KEY", "BOB_API_KEY")
 LLM_API_BASE = _get(
@@ -58,16 +58,25 @@ LLM_AUTH_STYLE = _get("LLM_AUTH_STYLE", default="auto")  # auto | x-api-key | be
 LLM_MAX_TOKENS = int(_get("LLM_MAX_TOKENS", default="2048"))
 LLM_TIMEOUT_S = int(_get("LLM_TIMEOUT_S", default="300"))
 
-# ── Projects: every project's repo lives under PROJECTS_ROOT ─────────
+# â”€â”€ watsonx.ai backend (LLM_BACKEND=watsonx) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+WATSONX_API_KEY = _get("WATSONX_API_KEY")
+WATSONX_PROJECT_ID = _get("WATSONX_PROJECT_ID")
+WATSONX_URL = _get("WATSONX_URL", default="https://us-south.ml.cloud.ibm.com")   # region endpoint
+WATSONX_MODEL_ID = _get("WATSONX_MODEL_ID", default="ibm/granite-4-h-small")
+
+# Concurrent LLM analyses per run (service.analyse_run); hard-capped at 20.
+ANALYSE_WORKERS = int(_get("ANALYSE_WORKERS", default="5"))
+
+# â”€â”€ Projects: every project's repo lives under PROJECTS_ROOT â”€â”€â”€â”€â”€â”€â”€â”€â”€
 PROJECTS_ROOT = Path(_get("PROJECTS_ROOT", default="/workspace/projects"))
 
-# ── GitHub (issues / pull requests) ──────────────────────────────────
+# â”€â”€ GitHub (issues / pull requests) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 GITHUB_TOKEN = _get("GITHUB_TOKEN")
 GITHUB_REPO = _get("GITHUB_REPO")                    # default owner/name for projects without their own
 GITHUB_API = _get("GITHUB_API_URL", default="https://api.github.com")
 GITHUB_DRY_RUN = _bool("GITHUB_DRY_RUN", False)
 
-# ── Behaviour ────────────────────────────────────────────────────────
+# â”€â”€ Behaviour â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 CONFIDENCE_THRESHOLD = float(_get("CONFIDENCE_THRESHOLD", default="0.6"))
 MAX_EXCERPT_CHARS = int(_get("MAX_EXCERPT_CHARS", default="12000"))
 MAX_SOURCE_CHARS = int(_get("MAX_SOURCE_CHARS", default="14000"))

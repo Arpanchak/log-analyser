@@ -1,6 +1,6 @@
 # MCP Tools Reference
 
-The log analyser exposes **15 tools** over the MCP protocol.  
+The log analyser exposes **17 tools** over the MCP protocol.  
 Each tool is an independent capability; an agent (Bob, watsonx Orchestrate, or any MCP client)
 calls them in sequence to triage a CI failure end-to-end.
 
@@ -33,6 +33,9 @@ list_projects
 
 ## 4 Collaborator Agents for watsonx Orchestrate
 
+> Optional. The web UI and the MCP server work without Orchestrate. Before connecting it, add authentication to the MCP endpoint.
+> A simpler split is two agents: **Triage** (read and draft tools) and **Publisher** (`create_issue`, `create_pull_request`, `start_ci_rerun`).
+
 Orchestrate calls sub-agents **"collaborator agents"**. Create one agent per group below in the
 Orchestrate Agent Builder, give each only its subset of tools, then create a **supervisor
 (orchestrator) agent** that lists the 4 collaborators as its tools.
@@ -41,7 +44,7 @@ Orchestrate Agent Builder, give each only its subset of tools, then create a **s
 |---|---|---|
 | 🔧 **Project Agent** | `list_projects`, `add_project` | Knows what repos are registered; onboards new ones |
 | 🔍 **Analysis Agent** | `submit_log`, `get_run`, `analyse_failure`, `analyse_all_failures`, `provide_info`, `get_case` | Parses logs, classifies failures, handles the info loop |
-| 🩹 **Fix Agent** | `generate_patch`, `submit_rerun`, `kb_search` | Proposes code fixes, validates them via rerun, checks the knowledge base |
+| 🩹 **Fix Agent** | `generate_patch`, `submit_rerun`, `start_ci_rerun`, `check_ci_rerun`, `kb_search` | Proposes code fixes, validates them via rerun (uploaded log or CI), checks the knowledge base. `start_ci_rerun` needs `approved=true` |
 | 🐙 **GitHub Agent** | `draft_issue`, `create_issue`, `draft_pull_request`, `create_pull_request` | Files bugs and opens PRs on GitHub — always after human approval |
 
 See [`flow-diagram.md`](flow-diagram.md) section 5 for the full routing diagram and hand-off table.
@@ -59,7 +62,7 @@ Make the server reachable from Orchestrate's network (public IP, VPN, or ngrok t
 1. Open **watsonx Orchestrate → Agent Builder → Connections** (or **Skills** → **Add skill source**).
 2. Choose **MCP server**.
 3. Enter the server URL: `http://<your-host>:8001/mcp`.
-4. Orchestrate discovers all 15 tools automatically.
+4. Orchestrate discovers all 17 tools automatically.
 
 **Step 3 — Create the 4 collaborator agents**
 For each agent in the table above:
@@ -168,13 +171,13 @@ If `needs_info` is true, call `provide_info` before proceeding.
 
 ## 6. `analyse_all_failures`
 
-**Purpose:** Analyse **every** failed test in a run sequentially, in configurable batches. Already-cached cases return instantly without an LLM call. Best tool for Orchestrate flows.  
+**Purpose:** Analyse **every** failed test in a run **in parallel**. Already-cached cases and knowledge-base hits return without an LLM call. One failing test never aborts the others; its error is listed in `errors`. Results keep the order of the run's tests.
 **Parameters:**
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `run_id` | string | required | Run ID from `submit_log` |
-| `batch_size` | int | `5` | Tests per batch (1–20). Controls LLM concurrency. |
+| `batch_size` | int | `0` | Tests analysed at the same time (1–20). `0` or negative = `ANALYSE_WORKERS` (default 5). Keep it within your LLM plan's rate limit. |
 
 **Returns:**
 ```json
@@ -182,6 +185,7 @@ If `needs_info` is true, call `provide_info` before proceeding.
   "run_id": "...",
   "total_failed": 14,
   "analysed": 14,
+  "workers": 5,
   "results": [
     {"test_id": "...", "case_id": "...", "category": "env_infra",
      "confidence": 0.92, "needs_info": false, "summary": "..."}
@@ -248,6 +252,28 @@ If `needs_info` is true, call `provide_info` before proceeding.
 | `log_text` | string | Full rerun log text |
 
 **Returns:** updated case dict with `rerun:{status, attempts}`.
+
+---
+
+## 10a. `start_ci_rerun`
+
+**Purpose:** Push the patch to a `log-analyser/fix-*` branch and dispatch the project's GitHub Actions workflow (`ci_workflow`) on it. This runs generated code in CI.
+**Parameters:**
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `case_id` | string | required | Case with a generated patch |
+| `approved` | bool | `false` | **Must be `true`** — only set after a human agreed to run the patch in CI |
+
+**Returns:** case dict with `rerun.status = "running"`. At most 3 CI runs are started per case. In dry-run nothing is pushed and the case stays `pending`.
+
+---
+
+## 10b. `check_ci_rerun`
+
+**Purpose:** Poll a running CI rerun. When the run is done, its `ci_artifact` log is analysed like `submit_rerun` (passed → verified, failed → re-analysis, fix branch deleted). A timeout (`CI_TIMEOUT_S`) or an unreadable log returns the case to `pending` with a `note`, so a log can still be uploaded.
+**Parameters:** `case_id` (string)
+**Returns:** updated case dict. While `rerun.status` is `running`, call again later.
 
 ---
 
@@ -325,7 +351,7 @@ KB statuses: `verified` (a rerun passed) > `suggested` (pending) > `open_issue` 
 
 ## Safety rules
 
-- `create_issue` and `create_pull_request` **require `approved=true`**. An agent must never pass `approved=true` without first showing the draft to a human and receiving explicit confirmation.
+- `create_issue`, `create_pull_request` and `start_ci_rerun` **require `approved=true`**. An agent must never pass `approved=true` without first showing the draft to a human and receiving explicit confirmation.
 - `GITHUB_DRY_RUN=true` in `.env` makes both create tools return placeholder URLs and never call GitHub write APIs — safe for demos and rehearsals.
 - Only `failed` tests can be analysed; calling `analyse_failure` on a passed or skipped test returns an error.
 - Patch generation is unavailable in generic mode (no project repository). `capabilities.can_patch` indicates whether it is possible.
@@ -336,5 +362,5 @@ KB statuses: `verified` (a rerun passed) > `suggested` (pending) > `open_issue` 
 
 1. Start the server: `python mcp_server.py streamable-http`
 2. In Orchestrate's MCP settings, add the server URL: `http://<host>:8001/mcp`
-3. Orchestrate discovers all 15 tools automatically.
+3. Orchestrate discovers all 17 tools automatically.
 4. Set `GITHUB_TOKEN`, `GITHUB_REPO`, and `GITHUB_DRY_RUN=false` in `.env` to enable real issue creation.

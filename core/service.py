@@ -5,9 +5,10 @@ generate_patch -> [rerun log: uploaded, or produced by a GitHub Actions run on a
 draft/create PR or issue (human approval required).
 """
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-from core import config, extract, github, kb, locator, parsers, patcher, projects, store
+from core import config, extract, github, kb, llm, locator, parsers, patcher, projects, store
 from core.classifier import classify
 from core.errors import AppError, GitHubError
 
@@ -204,11 +205,13 @@ def _public(case: dict) -> dict:
 
 
 def _classify(case: dict) -> None:
+    backend = llm.active_backend()               # captured before the call: the UI may switch mid-analysis
     case["classification"] = classify(case)
+    case["llm"] = {"backend": backend, "model": llm.model_of(backend)}
     cls = case["classification"]
     case["history"].append({"at": store.now(), "category": cls["category"],
                             "confidence": cls["confidence"], "source": case["source"],
-                            "info_count": len(case["info"])})
+                            "info_count": len(case["info"]), "backend": backend})
 
 
 def _replay_from_kb(case: dict, root, entry: dict) -> bool:
@@ -265,9 +268,45 @@ def analyse_failure(run_id: str, test_id: str) -> dict:
     if not (entry and root and _replay_from_kb(case, root, entry)):
         _classify(case)
     store.save("cases", case)
-    test["case_id"] = case["id"]
-    store.save("runs", run)
+
+    def link(fresh: dict) -> None:         # re-read under lock: parallel analyses share the run file
+        for t in fresh["tests"]:
+            if t["id"] == test_id:
+                t["case_id"] = case["id"]
+
+    store.update("runs", run_id, link)
     return _public(case)
+
+
+def analyse_run(run_id: str, workers: int = 0) -> dict:
+    """Analyse every failed test of a run, `workers` at a time (default config.ANALYSE_WORKERS, max 20).
+
+    KB hits and already-analysed tests return without an LLM call. One failing test never aborts the
+    others; its error is reported in `errors`. Results keep the order of the run's tests.
+    """
+    failed = [t for t in store.load("runs", run_id)["tests"] if t["status"] == "failed"]
+    workers = max(1, min(workers if workers > 0 else config.ANALYSE_WORKERS, 20, len(failed) or 1))
+
+    def one(test: dict) -> tuple[dict, dict | None, str]:
+        try:
+            return test, analyse_failure(run_id, test["id"]), ""
+        except AppError as exc:
+            return test, None, str(exc)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        outcomes = list(pool.map(one, failed))
+
+    results, errors = [], []
+    for test, case, error in outcomes:
+        if case is None:
+            errors.append({"test_id": test["id"], "error": error})
+            continue
+        cls = case.get("classification") or {}
+        results.append({"test_id": test["id"], "case_id": case["id"], "category": cls.get("category"),
+                        "confidence": cls.get("confidence"), "needs_info": cls.get("needs_info", False),
+                        "summary": cls.get("summary", "")})
+    return {"run_id": run_id, "total_failed": len(failed), "analysed": len(results),
+            "workers": workers, "results": results, "errors": errors}
 
 
 def get_case(case_id: str) -> dict:

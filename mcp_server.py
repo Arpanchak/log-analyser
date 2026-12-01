@@ -67,36 +67,14 @@ def analyse_failure(run_id: str, test_id: str) -> dict:
 
 
 @mcp.tool()
-def analyse_all_failures(run_id: str, batch_size: int = 5) -> dict:
-    """Analyse every failed test in a run, in batches of `batch_size` (default 5).
+def analyse_all_failures(run_id: str, batch_size: int = 0) -> dict:
+    """Analyse every failed test in a run in parallel, `batch_size` at a time (0 = server default, max 20).
 
-    Already-cached cases are returned instantly without an LLM call.
+    Already-cached cases and knowledge-base hits are returned without an LLM call.
     Returns {results: [{test_id, case_id, category, confidence, needs_info}], errors: [{test_id, error}]}.
     Useful for Orchestrate flows and batch triage without manual per-test calls.
     """
-    try:
-        run = service.get_run(run_id)
-    except Exception as exc:
-        return {"error": str(exc)}
-    failed = [t for t in run["tests"] if t["status"] == "failed"]
-    results, errors = [], []
-    batch_size = max(1, min(batch_size, 20))
-    for t in failed:
-        result = _run(service.analyse_failure, run_id, t["id"])
-        if "error" in result:
-            errors.append({"test_id": t["id"], "error": result["error"]})
-        else:
-            cls = result.get("classification") or {}
-            results.append({
-                "test_id": t["id"],
-                "case_id": result["id"],
-                "category": cls.get("category"),
-                "confidence": cls.get("confidence"),
-                "needs_info": cls.get("needs_info", False),
-                "summary": cls.get("summary", ""),
-            })
-    return {"run_id": run_id, "total_failed": len(failed),
-            "analysed": len(results), "results": results, "errors": errors}
+    return _run(service.analyse_run, run_id, batch_size)
 
 
 @mcp.tool()

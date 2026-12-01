@@ -53,7 +53,7 @@
 </head>
 <body>
 <h1>AI-Powered Log Analyser - Layered Architecture</h1>
-<div class="sub">Failure-log triage for multiple projects: upload, per-test parse, analyse failures only, patch, rerun, then a human-approved PR or issue. Dashed boxes are designed but not built.</div>
+<div class="sub">Failure-log triage for multiple projects: upload, per-test parse, analyse failures in parallel, patch, rerun (uploaded log or CI), then a human-approved PR or issue. LLM backend: Bob Shell or watsonx.ai. Dashed boxes are designed but not built.</div>
 
 <div class="wrap">
   <div class="side">
@@ -62,7 +62,7 @@
       <div class="src"><b>Upload / paste</b><span>POST /api/runs<br>up to 20M chars</span></div>
       <div class="src"><b>Sample logs</b><span>GET /api/samples<br>pytest, JUnit, Go, shell</span></div>
       <div class="src"><b>Saved uploads</b><span>GET /api/uploads<br>re-open earlier logs</span></div>
-      <div class="src"><b>MCP submit_log</b><span>agents (Bob, watsonx Orchestrate)</span></div>
+      <div class="src"><b>MCP submit_log</b><span>agents (Bob; watsonx<br>Orchestrate later)</span></div>
       <div class="src" style="border-style:dashed"><b style="color:#8a94a3">Jenkins fetch</b><span>later</span></div>
     </div>
   </div>
@@ -72,10 +72,11 @@
       <div class="name">1. PRESENTATION<br>LAYER<small>templates/index.html</small></div>
       <div class="items">
         <div class="item">Web UI<small>light-theme SPA<br>Runs, Projects, KB tabs</small></div>
+        <div class="item">LLM backend switch<small>header dropdown<br>Bob Shell / watsonx.ai</small></div>
         <div class="item">Per-test results<small>passed, failed, skipped<br>Analyse only on failed</small></div>
         <div class="item">Needs-info Q&amp;A<small>questions, answers,<br>confidence shown</small></div>
         <div class="item">Patch diff &amp; drafts<small>PR / issue drafts<br>approve to publish</small></div>
-        <div class="item">MCP clients<small>14 tools over<br>streamable-http :8001</small></div>
+        <div class="item">MCP clients<small>17 tools over<br>streamable-http :8001</small></div>
       </div>
     </div>
     <div class="arrow">&#9660;</div>
@@ -86,8 +87,9 @@
         <div class="item">Flask JSON API<small>app.py :5000<br>AppError mapped to 4xx</small></div>
         <div class="item">MCP server<small>mcp_server.py<br>errors as {"error": ...}</small></div>
         <div class="item">core/service.py<small>all orchestration<br>single layer web and MCP call</small></div>
+        <div class="item">Parallel analysis<small>analyse_run thread pool<br>ANALYSE_WORKERS, max 20</small></div>
         <div class="item">Project registry<small>projects.json<br>paths inside PROJECTS_ROOT</small></div>
-        <div class="item">Config via .env<small>core/config.py<br>LLM_* or BOB_*</small></div>
+        <div class="item">Config via .env<small>core/config.py<br>LLM_*, BOB_*, WATSONX_*</small></div>
       </div>
     </div>
     <div class="arrow">&#9660;</div>
@@ -109,8 +111,9 @@
       <div style="flex:1">
         <div class="items" style="margin-bottom:10px">
           <div class="item">KB first<small>verified fix, score &ge; 0.8<br>replay, no LLM call</small></div>
-          <div class="item">llm.chat() router<small>single entry point<br>LLM_BACKEND dispatch</small></div>
-          <div class="item">Bob Shell CLI<small>default backend<br>prompt on stdin, ask mode</small></div>
+          <div class="item">llm.chat() router<small>single entry point<br>UI override, else LLM_BACKEND</small></div>
+          <div class="item">Bob Shell CLI<small>.env default backend<br>prompt on stdin, ask mode</small></div>
+          <div class="item" style="border-color:#6b46b3">watsonx.ai SDK<small>ibm-watsonx-ai chat<br>shared thread-safe client</small></div>
           <div class="item">HTTP API<small>OpenAI-compatible<br>chat completions</small></div>
         </div>
         <div class="flow">
@@ -131,8 +134,9 @@
       <div class="items">
         <div class="item">SQLite KB<small>knowledge.db<br>Jaccard on normalised signature</small></div>
         <div class="item">KB status<small>verified &gt; suggested<br>&gt; open_issue</small></div>
-        <div class="item">Runs store<small>JSON, last 30 runs</small></div>
-        <div class="item">Cases store<small>JSON, last 200 cases<br>excerpt, patch, kb_hints</small></div>
+        <div class="item">Runs store<small>JSON, last 30 runs<br>per-object lock files</small></div>
+        <div class="item">Cases store<small>JSON, last 200 cases<br>excerpt, patch, kb_hints,<br>llm backend + model</small></div>
+        <div class="item">LLM override<small>llm-backend.json<br>UI choice, shared by all processes</small></div>
         <div class="item">Saved uploads<small>uploaded log files</small></div>
       </div>
     </div>
@@ -141,9 +145,10 @@
     <div class="layer l6">
       <div class="name">6. INTEGRATION<br>LAYER<small>core/github.py, project repos</small></div>
       <div class="items">
-        <div class="item">GitHub REST<small>issues, PRs via contents API<br>GITHUB_DRY_RUN supported</small></div>
+        <div class="item">GitHub REST<small>issues, PRs, fix branches<br>GITHUB_DRY_RUN supported</small></div>
+        <div class="item">GitHub Actions<small>CI rerun: dispatch workflow,<br>download log artifact</small></div>
         <div class="item">Project repos<small>read-only under<br>PROJECTS_ROOT</small></div>
-        <div class="item">LLM endpoint<small>IBM Bob / OpenAI-compatible</small></div>
+        <div class="item">LLM services<small>Bob service, watsonx.ai<br>(region endpoint), OpenAI-compatible</small></div>
         <div class="item later">Jenkins client<small>trigger and fetch rerun log<br>(later)</small></div>
       </div>
     </div>
@@ -152,13 +157,13 @@
   <div class="rside">
     <div class="loop">
       <div class="t">Rerun Loop</div>
-      <div>Apply patch<br>(outside the tool)</div>
+      <div>Upload rerun log<br><b>or</b> Run patch in CI<br>(fix branch + workflow,<br>check_ci_rerun polls)</div>
       <div class="big">&#8635;</div>
-      <div>Upload rerun log<br>submit_rerun<br>Passed: KB = verified, draft PR<br>Failed: re-analyse<br>max 2 attempts, then draft issue</div>
+      <div>submit_rerun<br>Passed: KB = verified, draft PR<br>Failed: re-analyse, CI branch<br>deleted; max 2 attempts,<br>then draft issue</div>
     </div>
     <div class="gate">
       <b>Human approval gate</b>
-      create_issue and create_pr publish only when approved = true
+      create_issue, create_pr and start_ci_rerun act only when approved = true
     </div>
   </div>
 </div>
