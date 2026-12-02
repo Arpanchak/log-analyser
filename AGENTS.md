@@ -17,7 +17,7 @@ Diagrams: `docs/flow-diagram.md`. User docs: `README.md`.
 | Path | Role |
 |---|---|
 | `app.py` | Flask JSON API + `templates/index.html` (light-theme SPA, 3 tabs) |
-| `mcp_server.py` | 17 MCP tools (v2 API: `from mcp.server.mcpserver import MCPServer`, `@mcp.tool()`) |
+| `mcp_server.py` | 17 MCP tools (v2 API: `from mcp.server.mcpserver import MCPServer`, `@mcp.tool()`); `MCP_AUTH_TOKEN` enables bearer auth on streamable-http |
 | `run.py` | Container entrypoint: gunicorn (:5000) + MCP streamable-http (:8001/mcp). Linux only |
 | `core/service.py` | All orchestration; the only layer web/MCP call |
 | `core/projects.py` | Registry in `DATA_DIR/projects.json`; paths must stay inside `PROJECTS_ROOT` |

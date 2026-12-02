@@ -141,6 +141,8 @@ python app.py
 
 ```powershell
 python mcp_server.py streamable-http   # listens on http://localhost:8001/mcp
+# Production / any non-local exposure: require a bearer token (401 without it)
+$env:MCP_AUTH_TOKEN = "<long random secret>"; python mcp_server.py streamable-http
 # or:
 python mcp_server.py                   # stdio mode (for local MCP clients)
 ```
@@ -253,4 +255,4 @@ docs/               Flow diagrams
 - One file per patch / PR. PRs are created via the GitHub Contents API, so the mounted repo is never written to.
 - KB matching uses Jaccard token similarity on normalised error text (no embeddings).
 - Data retention: last **30 runs** and **200 cases** are kept; the KB is not pruned automatically.
-- `run.py` (gunicorn) is **Linux-only**. On Windows run `python app.py` and `python mcp_server.py` separately.
+- `run.py` (gunicorn) is **Linux-only**. On Windows production use `python -m waitress --listen=0.0.0.0:5000 --threads=8 app:app` and `python mcp_server.py streamable-http` separately.

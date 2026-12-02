@@ -7,7 +7,7 @@ and section 5 of [`../docs/flow-diagram.md`](../docs/flow-diagram.md)).
 |---|---|---|
 | `agents/project_agent.yaml` | `project_agent` | `list_projects`, `add_project` |
 | `agents/analysis_agent.yaml` | `analysis_agent` | `submit_log`, `get_run`, `analyse_failure`, `analyse_all_failures`, `provide_info`, `get_case` |
-| `agents/fix_agent.yaml` | `fix_agent` | `generate_patch`, `submit_rerun`, `kb_search` |
+| `agents/fix_agent.yaml` | `fix_agent` | `generate_patch`, `submit_rerun`, `start_ci_rerun`, `check_ci_rerun`, `kb_search` |
 | `agents/github_agent.yaml` | `github_agent` | `draft_issue`, `create_issue`, `draft_pull_request`, `create_pull_request` |
 | `agents/ci_triage_orchestrator.yaml` | `ci_triage_orchestrator` | the 4 agents above as `collaborators` |
 | `agents/log_analysis_engine.yaml` | `log_analysis_engine` | none. The log analyser backend (`core/llm_orchestrate.py`) calls it for every classification and patch |
@@ -19,8 +19,9 @@ and section 5 of [`../docs/flow-diagram.md`](../docs/flow-diagram.md)).
 pip install ibm-watsonx-orchestrate
 orchestrate env add -n <name> -u <instance-url> --type ibm_iam
 orchestrate env activate <name>
-python mcp_server.py streamable-http        # :8001/mcp, must be reachable from Orchestrate
-.\orchestrate\deploy.ps1 -McpUrl "https://<host>/mcp"
+$env:MCP_AUTH_TOKEN = "<long random secret>"
+python mcp_server.py streamable-http        # :8001/mcp, must be reachable from Orchestrate over HTTPS
+.\orchestrate\deploy.ps1 -McpUrl "https://<host>/mcp" -McpToken $env:MCP_AUTH_TOKEN
 ```
 
 `log_analysis_engine` is what the app itself calls. Deploy it and put its id in `.env`:
@@ -44,8 +45,10 @@ against that version's `--help` and `agents create --output`. These were not run
 
 ## Security
 
-- The MCP endpoint has no authentication. Do not expose `:8001/mcp` on a public address. Use a VPN
-  or private network, or a reverse proxy that requires a token.
+- Set `MCP_AUTH_TOKEN` on the server: every request to `:8001/mcp` must then carry
+  `Authorization: Bearer <token>` (401 otherwise). `deploy.ps1 -McpToken` stores the same token in an
+  Orchestrate `bearer` connection. Without the variable the endpoint is open and logs a warning, so
+  keep it on a private network.
 - Keep `GITHUB_DRY_RUN=true` on the MCP server until the full flow is tested.
 - The `approved=true` gate is enforced in the server only as a boolean, so the agent prompt is what
   stops an agent setting it. Keep `create_issue` and `create_pull_request` on `github_agent` only.

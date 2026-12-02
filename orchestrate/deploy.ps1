@@ -5,10 +5,13 @@
 #   orchestrate env add -n <name> -u <instance-url> --type ibm_iam   # or mcsp / developer edition
 #   orchestrate env activate <name>
 #
-# Usage:  .\orchestrate\deploy.ps1 -McpUrl "https://<host>/mcp"
+# Usage:  .\orchestrate\deploy.ps1 -McpUrl "https://<host>/mcp" -McpToken "<same value as MCP_AUTH_TOKEN>"
+#         (-McpToken is optional only when the MCP endpoint is not exposed beyond a private network)
 param(
     [Parameter(Mandatory = $true)][string]$McpUrl,
-    [string]$ToolkitName = "log_analyser_tools"
+    [string]$McpToken = "",
+    [string]$ToolkitName = "log_analyser_tools",
+    [string]$ConnectionId = "log_analyser_mcp"
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,11 +22,21 @@ function Invoke-Orchestrate {
     if ($LASTEXITCODE -ne 0) { throw "orchestrate $($args -join ' ') failed ($LASTEXITCODE)" }
 }
 
-# 1. Remote MCP toolkit exposing all 15 tools.
-#    Re-running: remove the old toolkit first (orchestrate toolkits remove -n $ToolkitName).
+# 1. Remote MCP toolkit exposing all 17 tools.
+#    A toolkit that already exists (e.g. an old stdio one) is removed first so it is re-created as remote.
+$connArgs = @()
+if ($McpToken) {
+    & orchestrate connections add -a $ConnectionId 2>$null
+    foreach ($env in "draft", "live") {
+        Invoke-Orchestrate connections configure -a $ConnectionId --env $env --type team --kind bearer
+        Invoke-Orchestrate connections set-credentials -a $ConnectionId --env $env --token $McpToken
+    }
+    $connArgs = @("--app-id", $ConnectionId)
+}
+& orchestrate toolkits remove -n $ToolkitName 2>$null
 Invoke-Orchestrate toolkits add --kind mcp --name $ToolkitName `
     --description "CI failure log analyser: parse logs, classify failures, patch, rerun, GitHub issues/PRs" `
-    --url $McpUrl --transport streamable_http --tools "*"
+    --url $McpUrl --transport streamable_http --tools=* @connArgs
 
 # 2. Confirm the tool names match the "log_analyser_tools:<tool>" references used in the agent YAMLs.
 Invoke-Orchestrate tools list
