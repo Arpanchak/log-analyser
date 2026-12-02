@@ -42,6 +42,8 @@ def _save_upload(text: str, name: str) -> dict:
     return {"name": path.name, "size": len(text)}
 
 app = Flask(__name__)
+app.config["TEMPLATES_AUTO_RELOAD"] = True
+app.jinja_env.auto_reload = True
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
 
 
@@ -94,7 +96,7 @@ def healthz():
 def status():
     return jsonify({
         "llm_configured": llm.configured(),
-        "llm_backend": config.LLM_BACKEND,
+        "llm_backend": "orchestrate",
         "github_token": bool(config.GITHUB_TOKEN),
         "github_dry_run": config.GITHUB_DRY_RUN,
         "confidence_threshold": config.CONFIDENCE_THRESHOLD,

@@ -19,11 +19,11 @@ Diagrams: [`docs/flow-diagram.md`](docs/flow-diagram.md) · Context for agents: 
 2. **Upload a log** → deterministic parser (no LLM) produces per-test results. Parse errors count as failed; skipped tests are never analysed.
 3. **Analyse a failed test**
    - **Knowledge base first**: a *verified* fix with similarity ≥ `KB_MATCH_THRESHOLD` is replayed against the current file — no LLM call.
-   - **Otherwise the LLM** classifies the failure (`test_bug | product_bug | env_infra | flaky_timeout | unknown`) using the stack-trace source from the project repo.
+   - **Otherwise the Orchestrate agent** (`log_analysis_engine`) classifies the failure (`test_bug | product_bug | env_infra | flaky_timeout | unknown`) using the stack-trace source from the project repo.
 4. **Interactive loop**: below the confidence threshold the UI asks specific questions; answers are
    added as evidence and the analysis re-runs. A timeout without a stated *waiting_on* is capped at
    0.4 confidence and forces follow-up questions.
-5. **Patch** (repo mode only): the model emits OLD/NEW blocks that must match the file exactly; the diff is built locally.
+5. **Patch** (repo mode only): the agent emits OLD/NEW blocks that must match the file exactly; the diff is built locally.
 6. **Rerun**: upload the log of a rerun with the patch applied.
    - **Passed** → fix saved as *verified* in the KB; PR can be drafted.
    - **Failed** → re-analysed with the new log; after 2 attempts an issue is offered.
@@ -42,7 +42,7 @@ Diagrams: [`docs/flow-diagram.md`](docs/flow-diagram.md) · Context for agents: 
 |---|---|---|
 | Python 3.12+ | ✅ Required | Not needed |
 | Docker + Docker Compose | Not needed | ✅ Required |
-| Bob Shell CLI + `BOBSHELL_API_KEY` | ✅ `bob` on PATH (bob 2.x) | Installed in the image; only the key is needed |
+| watsonx Orchestrate agent `log_analysis_engine` + IBM Cloud API key | ✅ Required | ✅ Required (passed through `.env`) |
 | GitHub token | Optional | Optional |
 
 ---
@@ -53,7 +53,7 @@ Diagrams: [`docs/flow-diagram.md`](docs/flow-diagram.md) · Context for agents: 
 
 ```bash
 cp .env.example .env
-# Edit .env: set BOBSHELL_API_KEY (IBM Bob IDE -> Settings -> API Keys -> Shell)
+# Edit .env: set ORCHESTRATE_API_KEY, ORCHESTRATE_URL and ORCHESTRATE_AGENT_ID (see Configuration)
 docker compose up --build
 ```
 
@@ -110,7 +110,7 @@ pip install -r requirements.txt
 
 ```powershell
 Copy-Item .env.example .env
-# Open .env and set BOBSHELL_API_KEY (and optionally GITHUB_TOKEN, GITHUB_REPO)
+# Open .env and set ORCHESTRATE_API_KEY, ORCHESTRATE_URL, ORCHESTRATE_AGENT_ID (and optionally GITHUB_TOKEN, GITHUB_REPO)
 ```
 
 ### 4 — Set the projects root (optional)
@@ -155,19 +155,21 @@ Copy `.env.example` to `.env` and edit the values below.
 
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_API_KEY` | *(empty)* | **Required.** Your LLM API key |
-| `LLM_API_BASE` | IBM Bob inference URL | OpenAI-compatible chat completions endpoint |
-| `LLM_MODEL` | `premium-ide` | Model name to use |
-| `LLM_AUTH_STYLE` | `auto` | `auto` / `bearer` / `x-api-key` |
+| `ORCHESTRATE_API_KEY` | *(empty)* | **Required.** IBM Cloud API key; exchanged for a short-lived IAM token |
+| `ORCHESTRATE_URL` | *(empty)* | **Required.** Instance service URL (Orchestrate → profile → Settings → API details) |
+| `ORCHESTRATE_AGENT_ID` | *(empty)* | **Required.** `id` of `log_analysis_engine` (`orchestrate agents list -v`) |
+| `LLM_TIMEOUT_S` | `300` | Per-call timeout for the agent |
 | `PROJECTS_HOST_PATH` | `./projects` | Host path mounted into the container (Docker only) |
 | `PROJECTS_ROOT` | `/workspace/projects` | Projects root for local runs |
 | `GITHUB_TOKEN` | *(empty)* | GitHub token (`repo` scope, or fine-grained Issues + Contents + PRs write) |
 | `GITHUB_REPO` | *(empty)* | Fallback repo `owner/name` for projects without their own |
 | `GITHUB_DRY_RUN` | `true` | `true` → never call GitHub write APIs; returns placeholder URLs |
 | `CONFIDENCE_THRESHOLD` | `0.6` | Minimum confidence to skip follow-up questions |
-| `KB_MATCH_THRESHOLD` | `0.8` | Minimum similarity for a KB fix to be reused without LLM |
+| `KB_MATCH_THRESHOLD` | `0.8` | Minimum similarity for a KB fix to be reused without calling the agent |
 
-> A `401` / "Error while calling Bob's backend service" from `bob` means the key is expired or invalid; create a new one in the Bob IDE.
+All analysis, classification and patch generation goes through the Orchestrate agent. There is no Bob Shell and no direct model API call. Deploy the agent once with
+`orchestrate agents import -f orchestrate/agents/log_analysis_engine.yaml` then `orchestrate agents deploy -n log_analysis_engine`.
+An `IAM rejected the API key` error means `ORCHESTRATE_API_KEY` is invalid or revoked.
 
 ---
 
@@ -223,8 +225,8 @@ core/
   kb.py             SQLite knowledge base (DATA_DIR/knowledge.db)
   github.py         GitHub REST client; dry-run support
   store.py          JSON store: last 30 runs, last 200 cases
-  llm.py            Single LLM call point (dispatches to llm_bob or HTTP)
-  llm_bob.py        Bob Shell CLI backend (prompt on stdin, `ask` mode, empty workspace)
+  llm.py            Single LLM call point (delegates to llm_orchestrate)
+  llm_orchestrate.py  Calls the Orchestrate agent log_analysis_engine (IAM token, chat/completions)
   errors.py         AppError subclasses (mapped to JSON 4xx)
 templates/          Single-page UI (light theme, 3 tabs)
 samples/            Demo logs (pytest, JUnit XML, shell, Go)

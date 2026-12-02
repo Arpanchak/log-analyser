@@ -1,4 +1,4 @@
-"""MCP server exposing the log analyser to agents (Bob, Claude, etc.).
+"""MCP server exposing the log analyser to agents (watsonx Orchestrate, etc.).
 
 Transports: stdio (default, for local agents) or streamable-http (Docker / remote).
 Publishing tools require `approved=true`; agents must show the draft to a human first.

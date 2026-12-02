@@ -1,13 +1,13 @@
 # MCP Tools Reference
 
 The log analyser exposes **15 tools** over the MCP protocol.  
-Each tool is an independent capability; an agent (Bob, watsonx Orchestrate, or any MCP client)
+Each tool is an independent capability; an agent (watsonx Orchestrate or any MCP client)
 calls them in sequence to triage a CI failure end-to-end.
 
 Start the server:
 
 ```powershell
-# stdio (local agent / Bob Shell)
+# stdio (local agent)
 python mcp_server.py
 
 # HTTP (watsonx Orchestrate, remote agents)

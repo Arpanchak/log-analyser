@@ -156,8 +156,10 @@ a{color:var(--cy);text-decoration:none}
 
 /* ── Error bar ── */
 #err-wrap{padding:0 20px;position:sticky;top:0;z-index:90;pointer-events:none}
-#err-box{pointer-events:all;display:none;align-items:center;gap:10px;background:rgba(240,100,110,.1);border:1px solid var(--er-bd);color:var(--er2);border-radius:0 0 var(--rs) var(--rs);padding:8px 14px;font-size:12px;backdrop-filter:blur(10px)}
+#err-box{pointer-events:all;display:none;align-items:center;gap:10px;background:rgba(240,100,110,.1);border:1px solid var(--er-bd);color:var(--er2);border-radius:0 0 var(--rs) var(--rs);padding:8px 14px;font-size:12px;backdrop-filter:blur(10px);transition:all .2s ease}
 #err-box.on{display:flex}
+#err-box.ok{background:rgba(46,196,182,.12);border-color:var(--ok-bd);color:var(--ok2)}
+#err-box.ok #err-x{color:var(--ok2)}
 #err-x{margin-left:auto;background:none;border:none;color:var(--er2);cursor:pointer;font-size:14px;padding:0;line-height:1}
 
 /* ══════════════════════ DASHBOARD HOME ══════════════════════ */
@@ -1367,9 +1369,17 @@ function setBusy(msg){
     if(msg){b.dataset.w=b.disabled?'1':'';b.disabled=true}
     else if(b.dataset.w!==undefined){b.disabled=b.dataset.w==='1';delete b.dataset.w}})}
 
+let _toastTimer=null;
+function notify(msg,type='ok'){
+  if(_toastTimer)clearTimeout(_toastTimer);
+  const box=$('err-box'),t=$('err-t');
+  if(!msg){box.classList.remove('on','ok');return}
+  t.textContent=msg;box.classList.toggle('ok',type==='ok');box.classList.add('on');
+  _toastTimer=setTimeout(()=>{box.classList.remove('on','ok')},4000)}
 function showErr(e){
-  if(e){$('err-t').textContent=e.message||String(e);$('err-box').classList.add('on')}
-  else{$('err-box').classList.remove('on')}}
+  if(_toastTimer)clearTimeout(_toastTimer);
+  if(e){$('err-box').classList.remove('ok');$('err-t').textContent=e.message||String(e);$('err-box').classList.add('on')}
+  else{$('err-box').classList.remove('on','ok')}}
 function hideErr(){showErr(null)}
 async function act(lbl,fn){
   showErr(null);setBusy(lbl);
@@ -1514,7 +1524,7 @@ async function loadStatus(){
     const llmOk=s.llm_configured,ghOk=s.github_token;
     const pl=$('p-llm'),pg=$('p-gh');
     pl.className='status-pill '+(llmOk?'ok':'off');pl.querySelector('.dot').className='dot';
-    $('p-llm-t').textContent=s.llm_backend||'LLM';
+    $('p-llm-t').textContent='Orchestrate agent';
     pg.className='status-pill '+(ghOk?'ok':'warn');pg.querySelector('.dot').className='dot';
     $('p-gh-t').textContent='GitHub'+(s.github_dry_run?' (dry)':'');
     $('sf-llm').style.background=llmOk?'var(--ok2)':'var(--er2)';
@@ -1728,16 +1738,35 @@ function renderCase(c){
   if(patch){
     $('patch-src').textContent=patch.source||'';const pre=$('patch');pre.replaceChildren();
     (patch.diff||'').split('\n').forEach(ln=>{const sp=mk('span',ln);if(ln.startsWith('+')&&!ln.startsWith('+++'))sp.className='add';else if(ln.startsWith('-')&&!ln.startsWith('---'))sp.className='del';else if(ln.startsWith('@@'))sp.className='hdr';pre.appendChild(sp)})}
-  $('draft-card').classList.add('hid');const draft=c.draft;
+  $('draft-card').classList.add('hid');
+  const draft=c.pr_draft||c.issue_draft;
   if(draft){
-    $('draft-card').classList.remove('hid');draftKind=draft.kind;
-    $('draft-title-h').textContent=draft.kind==='pr'?'Pull Request draft':'GitHub issue draft';
-    $('draft-title').value=draft.title||'';$('draft-body').value=draft.body||'';
-    $('dups').textContent=draft.duplicate_warning||'';$('published').replaceChildren();
-    if(draft.url){const pub=mk('div','','pub');pub.appendChild(mk('span','Published: '));const a=mk('a',draft.url);a.href=draft.url;a.target='_blank';pub.appendChild(a);$('published').appendChild(pub)}}
+    draftKind=c.pr_draft?'pr':'issue';
+    $('draft-card').classList.remove('hid');
+    $('draft-title-h').textContent=draftKind==='pr'?'Pull Request draft':'GitHub issue draft';
+    $('draft-title').value=draft.title||'';
+    $('draft-body').value=draft.body||'';
+    $('dups').textContent=(draft.duplicates&&draft.duplicates.length)?('Similar issues: '+draft.duplicates.map(d=>'#'+d.number+' '+d.title).join(' · ')):'';
+    $('published').replaceChildren();
+    if(c.published&&c.published.length){
+      c.published.forEach(p=>{
+        const pub=mk('div','','pub');pub.appendChild(mk('span','Published: '));
+        const a=mk('a',p.url||p.html_url);a.href=p.url||p.html_url;a.target='_blank';
+        pub.appendChild(a);$('published').appendChild(pub)
+      })
+    }
+  }
   $('hint').textContent='';
-  if(caps){const msgs=[];if(!caps.can_patch)msgs.push('No patch — no project or source file located.');if(!caps.can_github)msgs.push('GitHub not configured.');$('hint').textContent=msgs.join('  ·  ')}
-  if(caps){$('btn-patch').disabled=!caps.can_patch;$('btn-issue').disabled=!caps.can_github;$('btn-pr').disabled=!(patch&&caps.can_github)}}
+  if(caps){
+    const msgs=[];
+    if(!caps.can_patch)msgs.push('No patch — no project or source file located.');
+    if(!caps.github_configured)msgs.push('GitHub not configured.');
+    $('hint').textContent=msgs.join('  ·  ');
+    $('btn-patch').disabled=!caps.can_patch;
+    $('btn-issue').disabled=!caps.can_issue;
+    $('btn-pr').disabled=!(patch&&caps.github_configured);
+  }
+}
 
 /* ══ Submit log ════════════════════════════════════════════════ */
 $('sample').onchange=()=>{const s=samples.find(x=>x.name===$('sample').value);if(s){$('log').value=s.text;$('file').value=''}};
@@ -1754,14 +1783,45 @@ $('btn-info').onclick=()=>act('Re-analysing…',async()=>{
   if(!answers.length||!answers[0].answer)throw new Error('Please answer at least one question.');
   current=await api('POST','/api/case/'+current.id+'/info',{answer:answers[0].answer,question:answers[0].question})});
 $('btn-continue').onclick=()=>act('Re-analysing…',async()=>{current=await api('POST','/api/case/'+current.id+'/info',{answer:'',question:'',force_continue:true})});
-$('btn-review-issue').onclick=()=>{};
-$('btn-patch').onclick=()=>act('Generating patch…',async()=>{current=await api('POST','/api/case/'+current.id+'/patch',{})});
-$('btn-patch2').onclick=()=>act('Regenerating…',async()=>{current=await api('POST','/api/case/'+current.id+'/patch',{notes:$('patch-notes').value})});
-$('btn-issue').onclick=()=>act('Drafting issue…',async()=>{current=await api('POST','/api/case/'+current.id+'/draft/issue',{})});
-$('btn-issue-cap').onclick=()=>act('Drafting issue…',async()=>{current=await api('POST','/api/case/'+current.id+'/draft/issue',{})});
-$('btn-pr').onclick=()=>act('Drafting PR…',async()=>{current=await api('POST','/api/case/'+current.id+'/draft/pr',{})});
-$('btn-kb').onclick=()=>act('Saving to KB…',async()=>{const res=await api('POST','/api/case/'+current.id+'/kb',{});$('hint').textContent=res.message||'Saved to knowledge base.'});
-$('btn-save').onclick=()=>act('Saving…',async()=>{current=await api('PUT','/api/case/'+current.id+'/draft/'+draftKind,{title:$('draft-title').value,body:$('draft-body').value})});
+$('btn-review-issue').onclick=()=>{const el=$('draft-card');if(el){el.classList.remove('hid');el.scrollIntoView({behavior:'smooth'})}};
+$('btn-patch').onclick=()=>act('Generating patch…',async()=>{
+  current=await api('POST','/api/case/'+current.id+'/patch',{});
+  notify('Patch generated successfully.','ok');
+  $('patch-card').scrollIntoView({behavior:'smooth'});
+});
+$('btn-patch2').onclick=()=>act('Regenerating…',async()=>{
+  current=await api('POST','/api/case/'+current.id+'/patch',{notes:$('patch-notes').value});
+  notify('Patch regenerated.','ok');
+  $('patch-card').scrollIntoView({behavior:'smooth'});
+});
+$('btn-issue').onclick=()=>act('Drafting issue…',async()=>{
+  current=await api('POST','/api/case/'+current.id+'/draft/issue',{});
+  notify('GitHub issue draft created.','ok');
+  $('draft-card').scrollIntoView({behavior:'smooth'});
+});
+$('btn-issue-cap').onclick=()=>act('Drafting issue…',async()=>{
+  current=await api('POST','/api/case/'+current.id+'/draft/issue',{});
+  notify('GitHub issue draft created.','ok');
+  $('draft-card').scrollIntoView({behavior:'smooth'});
+});
+$('btn-pr').onclick=()=>act('Drafting PR…',async()=>{
+  current=await api('POST','/api/case/'+current.id+'/draft/pr',{});
+  notify('Pull request draft created.','ok');
+  $('draft-card').scrollIntoView({behavior:'smooth'});
+});
+$('btn-kb').onclick=()=>act('Saving to KB…',async()=>{
+  const res=await api('POST','/api/case/'+current.id+'/kb',{});
+  notify('Saved to knowledge base! Similar failures will reuse this fix.','ok');
+  const b=$('btn-kb');
+  b.textContent='✓ Saved to KB';
+  b.style.borderColor='var(--ok-bd)';
+  b.style.color='var(--ok2)';
+  setTimeout(()=>{b.textContent='Save to KB';b.style.borderColor='';b.style.color=''},3000);
+});
+$('btn-save').onclick=()=>act('Saving…',async()=>{
+  current=await api('PUT','/api/case/'+current.id+'/draft/'+draftKind,{title:$('draft-title').value,body:$('draft-body').value});
+  notify('Draft changes saved.','ok');
+});
 $('btn-publish').onclick=()=>act('Publishing…',async()=>{
   if(!confirm('This will create a real '+(draftKind==='pr'?'pull request':'issue')+' on GitHub. Proceed?'))return;
   current=await api('POST','/api/case/'+current.id+'/publish/'+draftKind,{approved:true})});

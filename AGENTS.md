@@ -29,8 +29,8 @@ Diagrams: `docs/flow-diagram.md`. User docs: `README.md`.
 | `core/kb.py` | SQLite KB (`DATA_DIR/knowledge.db`), Jaccard similarity on normalised signatures |
 | `core/github.py` | REST client; every function takes `repo` first; dry-run support |
 | `core/store.py` | JSON store for `runs` (max 30) and `cases` (max 200) |
-| `core/llm.py` | The only entry point for LLM calls (`chat()`); dispatches on `LLM_BACKEND` |
-| `core/llm_bob.py` | Default backend: runs the `bob` CLI (like the original project). Prompt on stdin, `--mode ask`, empty workspace `DATA_DIR/bob-workspace`, key from `BOBSHELL_API_KEY` |
+| `core/llm.py` | The only entry point for LLM calls (`chat()`); delegates to `llm_orchestrate` |
+| `core/llm_orchestrate.py` | The only backend: POSTs to the Orchestrate agent `log_analysis_engine` (`/v1/orchestrate/{agent_id}/chat/completions`). IBM Cloud API key → IAM bearer token (cached, refreshed on 401). No Bob Shell, no direct model API |
 | `projects/demo-shop/` | Demo repo with a double-discount bug in `shop/pricing.py` |
 | `samples/` | Demo logs (pytest, JUnit XML, shell, go) |
 
@@ -56,7 +56,8 @@ Tests need no network, LLM or GitHub: `tests/conftest.py` isolates `DATA_DIR`/`P
 - Service functions raise `AppError` subclasses (`core/errors.py`); Flask maps them to JSON 4xx,
   MCP tools return `{"error": ...}`. Do not let those escape as 500s.
 - UI renders with `textContent` / DOM building only. Never use `innerHTML` with log or LLM text.
-- Config comes from `core/config.py` (parses `.env` itself; `LLM_*` or `BOB_*` names).
+- Config comes from `core/config.py` (parses `.env` itself; `ORCHESTRATE_*` names for the agent).
+- Never add a Bob Shell or direct model-API path: all LLM work goes to the Orchestrate agent `log_analysis_engine`.
 
 ## Safety rules (do not weaken)
 
@@ -79,8 +80,9 @@ Tests need no network, LLM or GitHub: `tests/conftest.py` isolates `DATA_DIR`/`P
 - `mcp` is 2.x: `FastMCP` does not exist; use `MCPServer`; client is `from mcp import Client`.
 - Windows: gunicorn does not run; use `python app.py`. `run.py` is for the Linux container.
 - Tooling quirk in some editors: multi-line `search_and_replace` can fail; prefer line-anchored diffs.
-- Docker image was not built in the authoring environment (no Docker). Build and smoke it before relying on it. It installs Bob Shell with the same installer as `docker/Dockerfile` in the parent repo; that step is unverified.
-- Bob Shell: the prompt must go on stdin (Windows command lines are limited to ~8 KB and `bob.cmd` goes through cmd.exe). A `401` in `bob run --log-level debug` / "Error while calling Bob's backend service" means an invalid `BOBSHELL_API_KEY`, not a code bug. `llm_bob` does not support `max_tokens`/`temperature` and reports estimated token counts.
+- Docker image was not built in the authoring environment (no Docker). Build and smoke it before relying on it.
+- Orchestrate agent: `log_analysis_engine` has no tools and a fixed model, so `max_tokens`/`temperature` passed to `llm.chat()` are ignored. Each call is a fresh thread. `IAM rejected the API key` means an invalid `ORCHESTRATE_API_KEY`. The agent must be deployed (`orchestrate agents deploy -n log_analysis_engine`) or the call returns an API error.
+- Orchestrate CLI on Windows: set `PYTHONIOENCODING=utf-8` or some commands crash on a unicode check mark. The CLI token expires after a few hours (`orchestrate env activate`); the app does not use it.
 
 ## Next steps (not built)
 
