@@ -221,7 +221,7 @@ Errors are returned as `{"error": "..."}` (never as 500s).
 
 ```
 app.py              Flask JSON API + single-page UI
-mcp_server.py       14 MCP tools (v2 MCPServer API)
+mcp_server.py       17 MCP tools (v2 MCPServer API)
 run.py              Linux container entrypoint (gunicorn + MCP)
 core/
   config.py         Env-var parsing (.env loaded here)
