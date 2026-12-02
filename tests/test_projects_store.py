@@ -92,6 +92,37 @@ def test_clone_project_success(isolated, monkeypatch):
     assert p["available"] is True
 
 
+def test_clone_project_registers_ci_workflow(isolated, monkeypatch):
+    """The Clone form passes ci_workflow / ci_artifact through, so 'Run patch in CI' works after a clone."""
+    import pathlib
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "which", lambda _: "/usr/bin/git")
+
+    def fake_run(cmd, **kw):
+        pathlib.Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
+        return type("R", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(__import__("subprocess"), "run", fake_run)
+    p = projects.clone_project("https://github.com/owner/myrepo.git", name="myrepo",
+                               github_repo="owner/myrepo", ci_workflow="rerun.yml")
+    assert p["ci_workflow"] == "rerun.yml" and p["ci_artifact"] == "rerun-log"
+    assert projects.get("myrepo")["ci_workflow"] == "rerun.yml"          # persisted, not just returned
+
+    from app import app as flask_app
+    flask_app.config["TESTING"] = True
+    r = flask_app.test_client().post("/api/projects/clone", json={
+        "git_url": "https://github.com/owner/other.git", "name": "other", "ci_workflow": "w.yml", "ci_artifact": "my-log"})
+    assert r.status_code == 201 and r.get_json()["ci_workflow"] == "w.yml" and r.get_json()["ci_artifact"] == "my-log"
+    bad = flask_app.test_client().post("/api/projects/clone", json={
+        "git_url": "https://github.com/owner/third.git", "name": "third", "ci_workflow": "../x.sh"})
+    assert bad.status_code == 400
+    assert not (config.PROJECTS_ROOT / "third").exists()                 # no unregistered clone left behind
+    retry = flask_app.test_client().post("/api/projects/clone", json={
+        "git_url": "https://github.com/owner/third.git", "name": "third", "ci_workflow": "rerun.yml"})
+    assert retry.status_code == 201                                      # the corrected request can be retried
+
+
+
 def test_clone_project_name_derived_from_url(isolated, monkeypatch):
     """Name is auto-derived from the URL slug when not provided."""
     import shutil as _shutil
@@ -172,3 +203,91 @@ def test_inject_token_https(isolated):
 def test_inject_token_rejects_non_https(isolated):
     with pytest.raises(AppError):
         projects._inject_token("git@github.com:owner/repo.git", "token")
+
+
+# ── refresh (git pull) ─────────────────────────────────────────────────────────
+
+def _git_clone_of_shop(isolated):
+    projects.add("shop", "shop")
+    (isolated / ".git").mkdir()
+
+
+def test_refreshable_flag_only_for_git_clones(isolated):
+    assert projects.add("shop", "shop")["refreshable"] is False
+    (isolated / ".git").mkdir()
+    assert projects.list_projects()[0]["refreshable"] is True
+
+
+def test_refresh_runs_ff_only_pull(isolated, monkeypatch):
+    _git_clone_of_shop(isolated)
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "which", lambda _: "/usr/bin/git")
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+        class R:
+            returncode = 0
+            stdout = "Already up to date.\n"
+            stderr = ""
+        return R()
+
+    monkeypatch.setattr(__import__("subprocess"), "run", fake_run)
+    out = projects.refresh("shop")
+    assert out["output"] == "Already up to date." and out["name"] == "shop"
+    assert seen["cmd"][-2:] == ["pull", "--ff-only"]
+
+
+def test_refresh_rejects_unknown_and_non_git(isolated):
+    with pytest.raises(AppError, match="Unknown project"):
+        projects.refresh("ghost")
+    projects.add("shop", "shop")
+    with pytest.raises(AppError, match="not a git clone"):
+        projects.refresh("shop")
+
+
+def test_refresh_no_git(isolated, monkeypatch):
+    _git_clone_of_shop(isolated)
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "which", lambda _: None)
+    with pytest.raises(AppError, match="git"):
+        projects.refresh("shop")
+
+
+def test_refresh_failure_hides_token_in_url(isolated, monkeypatch):
+    _git_clone_of_shop(isolated)
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "which", lambda _: "/usr/bin/git")
+
+    def fake_run(cmd, **kw):
+        class R:
+            returncode = 1
+            stdout = ""
+            stderr = "fatal: unable to access 'https://sekrettoken@github.com/o/r.git/': 403"
+        return R()
+
+    monkeypatch.setattr(__import__("subprocess"), "run", fake_run)
+    exc = pytest.raises(AppError, lambda: projects.refresh("shop"))
+    assert "sekrettoken" not in str(exc.value) and "git pull failed" in str(exc.value)
+
+
+def test_refresh_timeout_and_missing_binary(isolated, monkeypatch):
+    import subprocess
+    _git_clone_of_shop(isolated)
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "which", lambda _: "/usr/bin/git")
+
+    def timeout(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 120)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(AppError, match="timed out"):
+        projects.refresh("shop")
+
+    def missing(cmd, **kw):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(subprocess, "run", missing)
+    with pytest.raises(AppError, match="not found"):
+        projects.refresh("shop")
+

@@ -4,6 +4,7 @@ A project's repository must live under PROJECTS_ROOT, so the service can never r
 files from the host or container.
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -23,6 +24,9 @@ _GIT_URL_RE = re.compile(
 LOG_FORMATS = ("auto", "pytest", "junit", "go", "maven", "generic")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 _GH_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+_WORKFLOW_RE = re.compile(r"^[\w.-]+\.ya?ml$")
+_ARTIFACT_RE = re.compile(r"^[\w.-]{1,80}$")
+DEFAULT_CI_ARTIFACT = "rerun-log"
 
 
 def _file() -> Path:
@@ -58,7 +62,8 @@ def root_of(project: dict) -> Path:
 
 
 def _view(project: dict) -> dict:
-    return {**project, "available": root_of(project).is_dir()}
+    root = root_of(project)
+    return {**project, "available": root.is_dir(), "refreshable": (root / ".git").exists()}
 
 
 def list_projects() -> list[dict]:
@@ -73,7 +78,7 @@ def get(name: str) -> dict:
 
 
 def add(name: str, path: str = "", log_format: str = "auto", github_repo: str = "",
-        domain_hint: str = "") -> dict:
+        domain_hint: str = "", ci_workflow: str = "", ci_artifact: str = "") -> dict:
     name = (name or "").strip()
     if not _NAME_RE.match(name):
         raise AppError("Project name must be 1-40 characters: letters, digits, '.', '_' or '-'.")
@@ -82,12 +87,19 @@ def add(name: str, path: str = "", log_format: str = "auto", github_repo: str = 
     github_repo = (github_repo or "").strip()
     if github_repo and not _GH_RE.match(github_repo):
         raise AppError("github_repo must look like owner/name.")
+    ci_workflow = (ci_workflow or "").strip()
+    if ci_workflow and not _WORKFLOW_RE.match(ci_workflow):
+        raise AppError("ci_workflow must be a workflow file name such as rerun.yml.")
+    ci_artifact = (ci_artifact or "").strip() or DEFAULT_CI_ARTIFACT
+    if not _ARTIFACT_RE.match(ci_artifact):
+        raise AppError("ci_artifact may only contain letters, digits, '.', '_' and '-'.")
     rel = (path or name).strip()
     if not resolve_root(rel).is_dir():
         raise AppError(f"Directory '{rel}' not found under the projects root.")
     data = _read()
     data[name] = {"name": name, "path": rel, "log_format": log_format,
-                  "github_repo": github_repo, "domain_hint": (domain_hint or "").strip()[:500]}
+                  "github_repo": github_repo, "domain_hint": (domain_hint or "").strip()[:500],
+                  "ci_workflow": ci_workflow, "ci_artifact": ci_artifact}
     _write(data)
     return _view(data[name])
 
@@ -104,6 +116,28 @@ def github_repo_of(project: dict) -> str:
     return project.get("github_repo") or config.GITHUB_REPO
 
 
+def match_repo(repo: str) -> str:
+    """Project name for a GitHub 'owner/name', or '' if none.
+
+    Order: a project whose github_repo equals it; a project whose name or folder equals the repo
+    name; an unregistered folder named after the repo under PROJECTS_ROOT (registered on the spot).
+    """
+    repo = (repo or "").strip()
+    if not _GH_RE.match(repo):
+        return ""
+    short = repo.split("/")[1]
+    found = list(_read().values())
+    for p in found:
+        if (p.get("github_repo") or "").lower() == repo.lower():
+            return p["name"]
+    for p in found:
+        if short.lower() in (p["name"].lower(), Path(p["path"]).name.lower()):
+            return p["name"]
+    if _NAME_RE.match(short) and resolve_root(short).is_dir():
+        return add(short, short, "auto", repo)["name"]
+    return ""
+
+
 def _inject_token(url: str, token: str) -> str:
     """Embed a token into an https:// URL as https://token@host/path."""
     parsed = urllib.parse.urlparse(url)
@@ -117,7 +151,7 @@ def _inject_token(url: str, token: str) -> str:
 
 def clone_project(git_url: str, name: str = "", token: str = "",
                   log_format: str = "auto", github_repo: str = "",
-                  domain_hint: str = "") -> dict:
+                  domain_hint: str = "", ci_workflow: str = "", ci_artifact: str = "") -> dict:
     """Clone *git_url* into PROJECTS_ROOT/<name> then register and return the project.
 
     Raises AppError if git is not available, the URL looks unsafe, the target
@@ -168,4 +202,38 @@ def clone_project(git_url: str, name: str = "", token: str = "",
         stderr = result.stderr.replace(token, "***") if token else result.stderr
         raise AppError(f"git clone failed: {stderr.strip()[:400]}")
 
-    return add(name, path=name, log_format=log_format, github_repo=github_repo, domain_hint=domain_hint)
+    try:
+        return add(name, path=name, log_format=log_format, github_repo=github_repo, domain_hint=domain_hint,
+                   ci_workflow=ci_workflow, ci_artifact=ci_artifact)
+    except AppError:
+        shutil.rmtree(target, ignore_errors=True)   # invalid fields: do not leave an unregistered clone behind
+        raise
+
+
+def refresh(name: str) -> dict:
+    """Run `git pull --ff-only` in a registered project's repository (a git clone).
+
+    Returns the project view plus the pull output. Raises AppError if the project is unknown,
+    is not a git repository, git is missing, or the pull fails or times out.
+    """
+    project = get(name)
+    root = root_of(project)
+    if not (root / ".git").exists():
+        raise AppError(f"Project '{name}' is not a git clone; nothing to refresh.")
+    if not shutil.which("git"):
+        raise AppError("'git' executable not found. Install git on the server to use this feature.")
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "pull", "--ff-only"],
+            capture_output=True, text=True, timeout=120,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        raise AppError("git pull timed out after 120 seconds.")
+    except FileNotFoundError:
+        raise AppError("'git' executable not found.")
+    if result.returncode != 0:
+        # A clone made with a token keeps it in the remote URL; never surface it
+        stderr = re.sub(r"://[^@/\s]+@", "://***@", result.stderr)
+        raise AppError(f"git pull failed: {stderr.strip()[:400]}")
+    return {**_view(project), "output": result.stdout.strip()[:400]}

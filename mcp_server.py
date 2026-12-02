@@ -17,7 +17,8 @@ mcp = MCPServer(
         "Triage failed tests from CI logs. Workflow: list_projects -> submit_log (parses passed/failed/"
         "skipped; no LLM) -> analyse_all_failures (or analyse_failure for a single test; known problems "
         "are answered from the knowledge base without an LLM) -> if needs_info, call provide_info -> "
-        "generate_patch for code fixes, then submit_rerun with the rerun log -> draft_pull_request when "
+        "generate_patch for code fixes, then submit_rerun with the rerun log (or, for a project with a "
+        "ci_workflow and after human approval, start_ci_rerun then check_ci_rerun) -> draft_pull_request when "
         "the rerun passed, draft_issue otherwise. SHOW every draft to the user and call create_issue / "
         "create_pull_request with approved=true only after explicit approval."
     ),
@@ -39,9 +40,12 @@ def list_projects() -> list | dict:
 
 @mcp.tool()
 def add_project(name: str, path: str = "", log_format: str = "auto", github_repo: str = "",
-                domain_hint: str = "") -> dict:
-    """Register a project. `path` is a directory under the projects root (defaults to the name)."""
-    return _run(service.add_project, name, path, log_format, github_repo, domain_hint)
+                domain_hint: str = "", ci_workflow: str = "", ci_artifact: str = "") -> dict:
+    """Register a project. `path` is a directory under the projects root (defaults to the name).
+    `ci_workflow` (e.g. rerun.yml) enables verifying patches in GitHub Actions; `ci_artifact` is the
+    artifact name that workflow uploads its test log as (default rerun-log)."""
+    return _run(service.add_project, name, path, log_format, github_repo, domain_hint,
+                ci_workflow, ci_artifact)
 
 
 @mcp.tool()
@@ -63,36 +67,14 @@ def analyse_failure(run_id: str, test_id: str) -> dict:
 
 
 @mcp.tool()
-def analyse_all_failures(run_id: str, batch_size: int = 5) -> dict:
-    """Analyse every failed test in a run, in batches of `batch_size` (default 5).
+def analyse_all_failures(run_id: str, batch_size: int = 0) -> dict:
+    """Analyse every failed test in a run in parallel, `batch_size` at a time (0 = server default, max 20).
 
-    Already-cached cases are returned instantly without an LLM call.
+    Already-cached cases and knowledge-base hits are returned without an LLM call.
     Returns {results: [{test_id, case_id, category, confidence, needs_info}], errors: [{test_id, error}]}.
     Useful for Orchestrate flows and batch triage without manual per-test calls.
     """
-    try:
-        run = service.get_run(run_id)
-    except Exception as exc:
-        return {"error": str(exc)}
-    failed = [t for t in run["tests"] if t["status"] == "failed"]
-    results, errors = [], []
-    batch_size = max(1, min(batch_size, 20))
-    for t in failed:
-        result = _run(service.analyse_failure, run_id, t["id"])
-        if "error" in result:
-            errors.append({"test_id": t["id"], "error": result["error"]})
-        else:
-            cls = result.get("classification") or {}
-            results.append({
-                "test_id": t["id"],
-                "case_id": result["id"],
-                "category": cls.get("category"),
-                "confidence": cls.get("confidence"),
-                "needs_info": cls.get("needs_info", False),
-                "summary": cls.get("summary", ""),
-            })
-    return {"run_id": run_id, "total_failed": len(failed),
-            "analysed": len(results), "results": results, "errors": errors}
+    return _run(service.analyse_run, run_id, batch_size)
 
 
 @mcp.tool()
@@ -126,6 +108,21 @@ def submit_rerun(case_id: str, log_text: str) -> dict:
     """Submit the log of a rerun with the patch applied. Passed -> verified in the knowledge base;
     failed -> automatic re-analysis with the new log."""
     return _run(service.submit_rerun, case_id, log_text)
+
+
+@mcp.tool()
+def start_ci_rerun(case_id: str, approved: bool = False) -> dict:
+    """Push the patch to a fix branch and run the project's GitHub Actions workflow on it. Runs
+    generated code in CI, so it requires approved=true AFTER a human agreed. Then call
+    check_ci_rerun until rerun.status is passed or failed."""
+    return _run(service.start_ci_rerun, case_id, approved)
+
+
+@mcp.tool()
+def check_ci_rerun(case_id: str) -> dict:
+    """Check a running CI rerun. When the run is done its log is analysed like submit_rerun:
+    passed -> verified; failed -> re-analysis. While rerun.status is 'running', call again later."""
+    return _run(service.poll_ci_rerun, case_id)
 
 
 @mcp.tool()

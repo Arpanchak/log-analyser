@@ -220,6 +220,8 @@ a{color:var(--cy);text-decoration:none}
 .ch-ico.g svg{stroke:var(--ok2)}
 .ch-r{margin-left:auto;display:flex;align-items:center;gap:7px}
 .ch-meta{font-size:10px;color:var(--tx3)}
+.case-nav{display:inline-flex;align-items:center;gap:6px}
+.case-nav.hid{display:none}
 .ch-trend{font-size:10px;font-weight:700}
 .ch-trend.up{color:var(--ok2)}
 .ch-trend.dn{color:var(--er2)}
@@ -340,6 +342,8 @@ a{color:var(--cy);text-decoration:none}
 .ra-bdg.ok{background:var(--ok-bg);color:var(--ok2);border:1px solid var(--ok-bd)}
 .ra-bdg.fail{background:var(--er-bg);color:var(--er2);border:1px solid var(--er-bd)}
 .ra-bdg.info{background:var(--ind-bg);color:var(--ind2);border:1px solid var(--ind-bd)}
+.ra-bdg.mut{background:rgba(var(--ov),.05);color:var(--tx3);border:1px solid var(--bd)}
+.ra-bdg.warn{background:var(--wa-bg);color:var(--wa2);border:1px solid var(--wa-bd)}
 .ra-open{font-size:9.5px;padding:2px 8px;border-radius:5px;background:rgba(var(--ov),.05);color:var(--tx3);border:1px solid var(--bd);cursor:pointer;transition:all .15s}
 .ra-open:hover{background:rgba(212,176,106,.1);color:var(--vio2);border-color:var(--vio-bd)}
 
@@ -1078,6 +1082,11 @@ html[data-theme="light"] .hh-orb::before{background:radial-gradient(circle,rgba(
             <div class="ch-ico v"><svg viewBox="0 0 18 18"><path d="M9 1v4M9 13v4M1 9h4M13 9h4"/><circle cx="9" cy="9" r="3"/></svg></div>
             <h2>Diagnosis</h2>
             <span class="ch-r">
+              <span class="case-nav hid" id="case-nav">
+                <button class="b-sec btn-xs" id="case-prev" title="Previous analysis" aria-label="Previous analysis">&#9664;</button>
+                <span class="mt" id="case-pos" style="font-size:11px"></span>
+                <button class="b-sec btn-xs" id="case-next" title="Next analysis" aria-label="Next analysis">&#9654;</button>
+              </span>
               <span class="status-pill" id="r-src" style="border:1px solid var(--bd2)"></span>
               <span class="mt ch-meta" id="c-name"></span>
             </span>
@@ -1150,8 +1159,11 @@ html[data-theme="light"] .hh-orb::before{background:radial-gradient(circle,rgba(
             <div class="ch-ico g"><svg viewBox="0 0 18 18"><polyline points="4 10 7 13 14 6"/></svg></div>
             <h2>Re-analyse after a rerun</h2>
           </div>
-          <p class="mt" style="font-size:11px;margin-bottom:10px">Apply the patch, rerun the test, then upload the new log. Passed → fix saved as verified.</p>
+          <p class="mt" style="font-size:11px;margin-bottom:10px">Run the patch in GitHub Actions (pushes a fix branch and runs the project's workflow), or apply it yourself, rerun the test and upload the new log. Passed → fix saved as verified.</p>
           <div class="fgr" style="align-items:flex-end">
+            <button class="b-pri hid" id="btn-ci">Run patch in CI</button>
+          </div>
+          <div class="fgr" style="align-items:flex-end;margin-top:8px">
             <div class="fg"><label class="lbl">Rerun log file</label><input type="file" id="rerun-file"></div>
             <button class="b-sec" id="btn-rerun">Submit rerun log</button>
             <button class="b-sec" id="btn-pr">Draft pull request</button>
@@ -1206,6 +1218,10 @@ html[data-theme="light"] .hh-orb::before{background:radial-gradient(circle,rgba(
             <div class="fg"><label class="lbl">Log format</label><select id="np-fmt"></select></div>
             <div class="fg fg2"><label class="lbl">GitHub repo</label><input type="text" id="np-gh" placeholder="owner/name"></div>
           </div>
+          <div class="fgr" style="margin-top:8px">
+            <div class="fg"><label class="lbl">CI workflow <span class="hint">(optional, enables "Run patch in CI")</span></label><input type="text" id="np-ci" placeholder="rerun.yml"></div>
+            <div class="fg"><label class="lbl">CI log artifact <span class="hint">(default rerun-log)</span></label><input type="text" id="np-art" placeholder="rerun-log"></div>
+          </div>
           <div class="fg" style="margin-top:8px">
             <label class="lbl">Domain hint <span class="hint">(optional)</span></label>
             <input type="text" id="np-hint" placeholder="e.g. Kubernetes storage operator">
@@ -1225,6 +1241,10 @@ html[data-theme="light"] .hh-orb::before{background:radial-gradient(circle,rgba(
           <div class="fgr" style="margin-top:8px">
             <div class="fg"><label class="lbl">Log format</label><select id="cl-fmt"></select></div>
             <div class="fg fg2"><label class="lbl">GitHub repo</label><input type="text" id="cl-gh" placeholder="owner/name"></div>
+          </div>
+          <div class="fgr" style="margin-top:8px">
+            <div class="fg"><label class="lbl">CI workflow <span class="hint">(optional, enables "Run patch in CI")</span></label><input type="text" id="cl-ci" placeholder="rerun.yml"></div>
+            <div class="fg"><label class="lbl">CI log artifact <span class="hint">(default rerun-log)</span></label><input type="text" id="cl-art" placeholder="rerun-log"></div>
           </div>
           <div class="fg" style="margin-top:8px">
             <label class="lbl">Domain hint <span class="hint">(optional)</span></label>
@@ -1437,6 +1457,30 @@ function animateNum(id,to){
   if(from===to||(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches)){e.textContent=to.toLocaleString();return}
   const t0=performance.now(),d=900;
   (function f(now){const p=Math.min(1,(now-t0)/d);e.textContent=Math.round(from+(to-from)*(1-Math.pow(1-p,3))).toLocaleString();if(p<1)requestAnimationFrame(f)})(t0)}
+/* Source + time helpers: CI runs are labelled "GitHub Actions", patch-verification runs "CI rerun", everything else "Uploaded". */
+const isRerun=r=>r.origin==='ci_rerun';
+const srcLabel=r=>isRerun(r)?'CI rerun':r.source==='github_actions'?'GitHub Actions':'Uploaded';
+const fmtTime=iso=>(iso||'').replace('T',' ').replace(/\+00:00$/,'')+' UTC';
+function srcBadge(r){
+  const b=mk('span',srcLabel(r),'ra-bdg '+(isRerun(r)?'warn':r.source==='github_actions'?'info':'mut'));
+  const m=r.meta||{};
+  b.title=isRerun(r)?'Patch verification run'+(r.rerun_of?' for case '+r.rerun_of:'')+' · '+(m.branch||'')
+    :r.source==='github_actions'?['run #'+(m.run_number||'?'),m.workflow,m.branch,(m.sha||'').slice(0,7)].filter(Boolean).join(' · '):'Uploaded or pasted in this UI';
+  return b}
+function openRun(r){return act('Restoring…',async()=>{const full=await api('GET','/api/runs/'+r.id);current=null;hideCards();renderRun(full);switchTab('analyse')})}
+function runRows(box,list,emptyT,emptyS,showAnalysed){
+  box.replaceChildren();
+  if(!list.length){const es=mk('div','','es');es.style.padding='16px';es.appendChild(mk('div',emptyT,'es-t'));es.appendChild(mk('div',emptyS,'es-s'));box.appendChild(es);return}
+  list.forEach(r=>{
+    const fail=r.counts.failed>0;
+    const row=mk('div','','ra-row');
+    const ico=mk('div','','ra-icon '+(fail?'fail':'ok'));ico.appendChild(svgIcon(fail?'fail':'ok'));
+    const info=mk('div','','ra-info');
+    info.appendChild(mk('div',r.name,'ra-name'));
+    info.appendChild(mk('div',[r.project||'no project',r.format,fmtTime(r.created)].join(' · '),'ra-meta'));
+    const bdg=mk('span',showAnalysed?r.analysed+'/'+r.counts.failed+' analysed':r.counts.failed+' fail','ra-bdg '+(fail?'fail':'ok'));
+    const btn=mk('button',showAnalysed?'Open':'Analyse','ra-open');btn.onclick=()=>openRun(r);
+    row.append(ico,info,srcBadge(r),bdg,btn);box.appendChild(row)})}
 async function refreshDashboard(){
   try{
     const runs=await api('GET','/api/runs');
@@ -1605,14 +1649,14 @@ async function loadProjects(){
   avail.forEach(n=>{const o=mk('option',n);o.value=n;$('np-path').appendChild(o)})}
 
 $('btn-addproj').onclick=()=>act('Adding…',async()=>{
-  await api('POST','/api/projects',{name:$('np-name').value,path:$('np-path').value,log_format:$('np-fmt').value,github_repo:$('np-gh').value,domain_hint:$('np-hint').value});
-  $('np-name').value=$('np-gh').value=$('np-hint').value='';await loadProjects()});
+  await api('POST','/api/projects',{name:$('np-name').value,path:$('np-path').value,log_format:$('np-fmt').value,github_repo:$('np-gh').value,domain_hint:$('np-hint').value,ci_workflow:$('np-ci').value,ci_artifact:$('np-art').value});
+  $('np-name').value=$('np-gh').value=$('np-hint').value=$('np-ci').value=$('np-art').value='';await loadProjects()});
 $('btn-clone').onclick=async()=>{
   $('clone-err').classList.add('hid');const url=$('cl-url').value.trim();
   if(!url){$('clone-err').textContent='Git URL is required.';$('clone-err').classList.remove('hid');return}
   $('btn-clone').disabled=true;$('clone-busy').textContent='Cloning… (up to 2 min)';
-  try{await api('POST','/api/projects/clone',{git_url:url,name:$('cl-name').value.trim(),token:$('cl-token').value,log_format:$('cl-fmt').value,github_repo:$('cl-gh').value.trim(),domain_hint:$('cl-hint').value.trim()});
-    $('cl-url').value=$('cl-name').value=$('cl-token').value=$('cl-gh').value=$('cl-hint').value='';await loadProjects()}
+  try{await api('POST','/api/projects/clone',{git_url:url,name:$('cl-name').value.trim(),token:$('cl-token').value,log_format:$('cl-fmt').value,github_repo:$('cl-gh').value.trim(),domain_hint:$('cl-hint').value.trim(),ci_workflow:$('cl-ci').value.trim(),ci_artifact:$('cl-art').value.trim()});
+    $('cl-url').value=$('cl-name').value=$('cl-token').value=$('cl-gh').value=$('cl-hint').value=$('cl-ci').value=$('cl-art').value='';await loadProjects()}
   catch(e){$('clone-err').textContent=e.message||String(e);$('clone-err').classList.remove('hid')}
   finally{$('btn-clone').disabled=false;$('clone-busy').textContent=''}};
 
@@ -1652,7 +1696,9 @@ function makeSpark(n){
   return d}
 
 function renderRun(r){
-  run=r;$('run-card').classList.remove('hid');$('run-meta').textContent=r.name+'  ·  '+r.format;
+  run=r;$('run-card').classList.remove('hid');
+  const rm=r.meta||{};
+  $('run-meta').textContent=r.name+'  ·  '+r.format+'  ·  '+(isRerun(r)?'CI rerun (patch verification, not a new failure)':r.source==='github_actions'?'GitHub Actions'+(rm.run_number?' #'+rm.run_number:'')+(rm.branch?' ('+rm.branch+')':''):'Uploaded')+'  ·  '+fmtTime(r.created);
   const sg=$('stats');sg.replaceChildren();
   [['passed','c-pass',r.counts.passed,'<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 9 7 12 14 5"/></svg>'],
    ['failed','c-fail',r.counts.failed,'<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="9" r="8"/><line x1="6" y1="6" x2="12" y2="12"/><line x1="12" y1="6" x2="6" y2="12"/></svg>'],
@@ -1668,12 +1714,12 @@ function renderRun(r){
   const ord={failed:0,passed:1,skipped:2};
   [...r.tests].sort((a,b)=>ord[a.status]-ord[b.status]).slice(0,300).forEach(t=>{
     const tr=mk('tr');tr.dataset.tid=t.id;const ctd=mk('td');
-    if(t.status==='failed'&&!t.case_id){const c=document.createElement('input');c.type='checkbox';c.className='chkt';c.dataset.tid=t.id;c.onchange=updateSel;ctd.appendChild(c)}
+    if(t.status==='failed'&&!t.case_id&&!isRerun(r)){const c=document.createElement('input');c.type='checkbox';c.className='chkt';c.dataset.tid=t.id;c.onchange=updateSel;ctd.appendChild(c)}
     tr.appendChild(ctd);tr.appendChild(mk('td',t.id));
     const std=mk('td');std.appendChild(mk('span',t.status+(t.kind==='error'?' (error)':''),'bdg b-'+(t.status==='passed'?'pass':t.status==='failed'?'fail':'skip')));tr.appendChild(std);
     tr.appendChild(mk('td',t.reason||''));
     const atd=mk('td');
-    if(t.status==='failed'){
+    if(t.status==='failed'&&!isRerun(r)){
       const b=mk('button',t.case_id?'Open analysis':'Analyse','b-sec btn-xs');
       b.onclick=()=>act('Analysing…',async()=>{
         current=await api('POST','/api/runs/'+r.id+'/analyse',{test_id:t.id});t.case_id=current.id;
@@ -1709,14 +1755,29 @@ $('btn-analyse-sel').onclick=async()=>{
   $('btn-stop-batch').style.display='none';$('btn-analyse-sel').disabled=false;if(current)renderCase(current)};
 
 /* ══ Case ══════════════════════════════════════════════════════ */
+/* previous / next analysis: walks the analysed tests of the open run without pressing Analyse again */
+function analysedTests(){return run?run.tests.filter(t=>t.case_id):[]}
+function updateCaseNav(){
+  const list=analysedTests(),i=current?list.findIndex(t=>t.case_id===current.id):-1;
+  $('case-nav').classList.toggle('hid',list.length<2||i<0);
+  $('case-pos').textContent=(i+1)+' / '+list.length;
+  $('case-prev').disabled=i<=0;$('case-next').disabled=i<0||i>=list.length-1}
+async function gotoCase(delta){
+  const list=analysedTests(),i=current?list.findIndex(t=>t.case_id===current.id):-1,j=i+delta;
+  if(i<0||j<0||j>=list.length)return;
+  showErr(null);
+  try{renderCase(await api('GET','/api/case/'+list[j].case_id))}catch(e){showErr(e)}}
+$('case-prev').onclick=()=>gotoCase(-1);
+$('case-next').onclick=()=>gotoCase(1);
+
 function renderCase(c){
-  current=c;const k=c.classification,caps=c.capabilities;
+  current=c;const k=c.classification,caps=c.capabilities;updateCaseNav();
   $('case-card').classList.remove('hid');$('c-name').textContent='· '+c.name;
   const cat=$('r-cat');cat.textContent=k.category;cat.className='chip '+k.category;
   $('r-bar').style.width=Math.round(k.confidence*100)+'%';$('r-conf').textContent=Math.round(k.confidence*100)+'%';
   const src=$('r-src');
   if(c.source==='kb'){src.textContent='⚡ KB (no LLM)';src.style.background='var(--ok-bg)';src.style.color='var(--ok2)';src.style.borderColor='var(--ok-bd)'}
-  else{src.textContent='🤖 LLM analysis';src.style.background='';src.style.color='var(--tx3)';src.style.borderColor='var(--bd2)'}
+  else{const m=c.llm||{};src.textContent='🤖 LLM analysis'+(m.backend?' · '+m.backend+(m.model?' · '+m.model:''):'');src.style.background='';src.style.color='var(--tx3)';src.style.borderColor='var(--bd2)'}
   const hints=$('kbhints');hints.replaceChildren();
   if(c.kb_hints&&c.kb_hints.length&&c.source!=='kb'){
     const box=mk('div','','kb-hint');box.appendChild(mk('strong','Similar known problems: '));
@@ -1736,26 +1797,32 @@ function renderCase(c){
   $('ex-banner').classList.toggle('hid',!c.analysis_exhausted);
   const patch=c.patch;$('patch-card').classList.toggle('hid',!patch);
   if(patch){
-    $('patch-src').textContent=patch.source||'';const pre=$('patch');pre.replaceChildren();
-    (patch.diff||'').split('\n').forEach(ln=>{const sp=mk('span',ln);if(ln.startsWith('+')&&!ln.startsWith('+++'))sp.className='add';else if(ln.startsWith('-')&&!ln.startsWith('---'))sp.className='del';else if(ln.startsWith('@@'))sp.className='hdr';pre.appendChild(sp)})}
-  $('draft-card').classList.add('hid');
-  const draft=c.pr_draft||c.issue_draft;
-  if(draft){
-    draftKind=c.pr_draft?'pr':'issue';
-    $('draft-card').classList.remove('hid');
-    $('draft-title-h').textContent=draftKind==='pr'?'Pull Request draft':'GitHub issue draft';
-    $('draft-title').value=draft.title||'';
-    $('draft-body').value=draft.body||'';
-    $('dups').textContent=(draft.duplicates&&draft.duplicates.length)?('Similar issues: '+draft.duplicates.map(d=>'#'+d.number+' '+d.title).join(' · ')):'';
-    $('published').replaceChildren();
-    if(c.published&&c.published.length){
-      c.published.forEach(p=>{
-        const pub=mk('div','','pub');pub.appendChild(mk('span','Published: '));
-        const a=mk('a',p.url||p.html_url);a.href=p.url||p.html_url;a.target='_blank';
-        pub.appendChild(a);$('published').appendChild(pub)
-      })
-    }
-  }
+    $('patch-src').textContent=patch.from_kb?'replayed from a verified KB fix (no LLM call)':'';
+    (patch.diff||'').split('\n').forEach(ln=>{const sp=mk('span',ln+'\n');if(ln.startsWith('+')&&!ln.startsWith('+++'))sp.className='add';else if(ln.startsWith('-')&&!ln.startsWith('---'))sp.className='del';else if(ln.startsWith('@@'))sp.className='hdr';pre.appendChild(sp)})}
+  const rs=$('rerun-status');rs.replaceChildren();
+  if(patch&&(patch.warnings||[]).length){const wb=mk('div','','ib wa');patch.warnings.forEach(w=>wb.appendChild(mk('div','Review needed: '+w,'ib-t')));rs.appendChild(wb)}
+  /* link to the GitHub Actions run: the exact run when known, else the workflow runs filtered by the fix branch */
+  const ciLink=()=>{
+    const direct=(c.ci&&c.ci.run_url)||c.ci_last_run||'';
+    if(/^https:\/\/github\.com\//i.test(direct))return direct;
+    if(c.ci&&c.ci.branch&&caps&&/^[\w.-]+\/[\w.-]+$/.test(caps.github_repo||''))return 'https://github.com/'+caps.github_repo+'/actions?query=branch%3A'+encodeURIComponent(c.ci.branch);
+    return ''};
+  const addRunLink=(box)=>{const u=ciLink();if(u){const a=mk('a','Open the run on GitHub');a.href=u;a.target='_blank';a.rel='noopener';a.style.display='inline-block';a.style.marginTop='4px';box.appendChild(a)}};
+  if(rr&&rr.status==='running'){
+    const box=mk('div','','ib');
+    box.appendChild(mk('div','CI run in progress on GitHub Actions (not on this machine)… this page checks every 15 seconds.','ib-t'));
+    addRunLink(box);
+    rs.appendChild(box);scheduleCiPoll(c.id)}
+  else if(rr&&rr.status==='pending'&&rr.note){const box=mk('div','','ib');box.appendChild(mk('div',rr.note,'ib-t'));addRunLink(box);rs.appendChild(box)}
+  else if(rr&&rr.status!=='pending'){
+    const ok=rr.status==='passed';const warned=ok&&patch&&(patch.warnings||[]).length;const box=mk('div','','ib '+(ok?'ok':'er'));
+    box.appendChild(mk('div',ok?(warned?'Rerun passed, but the patch changes an assertion, so it was saved as a suggestion, not a verified fix. Review it before drafting the pull request.':'Rerun passed — fix verified and saved to the knowledge base. You can draft the pull request.'):'Rerun failed (attempt '+rr.attempts+'). The new log was analysed; see the updated diagnosis above.'+(rr.exhausted?' Attempts exhausted: draft an issue.':''),'ib-t'));addRunLink(box);rs.appendChild(box)}
+  const running=!!(rr&&rr.status==='running');
+  $('btn-ci').classList.toggle('hid',!(caps&&caps.can_ci_rerun));
+  $('btn-rerun').disabled=running;
+  $('btn-pr').disabled=!patch;
+  /* drafts are shown only after an explicit draft/review action; hide them once the draft is gone or the case changed */
+  if(draftKind&&(draftCase!==c.id||!c[draftKind+'_draft'])){draftKind=null;$('draft-card').classList.add('hid')}
   $('hint').textContent='';
   if(caps){
     const msgs=[];
@@ -1823,8 +1890,23 @@ $('btn-save').onclick=()=>act('Saving…',async()=>{
   notify('Draft changes saved.','ok');
 });
 $('btn-publish').onclick=()=>act('Publishing…',async()=>{
-  if(!confirm('This will create a real '+(draftKind==='pr'?'pull request':'issue')+' on GitHub. Proceed?'))return;
-  current=await api('POST','/api/case/'+current.id+'/publish/'+draftKind,{approved:true})});
+  const kind=draftKind;
+  if(!confirm('Create this '+(kind==='pr'?'pull request':'issue')+' on GitHub now?'))return;
+  await api('PUT','/api/case/'+current.id+'/draft/'+kind,{title:$('draft-title').value,body:$('draft-body').value});
+  const r=await api('POST','/api/case/'+current.id+'/publish/'+kind,{approved:true});current=r.case;
+  const box=$('published');box.replaceChildren();box.appendChild(mk('b',r.published.dry_run?'Dry run (nothing created): ':'Created: '));
+  const a=mk('a',r.published.url);a.href=r.published.url;a.target='_blank';a.rel='noopener';box.appendChild(a)});
+let ciTimer=null;
+function scheduleCiPoll(id){
+  if(ciTimer)return;
+  ciTimer=setTimeout(async()=>{
+    ciTimer=null;
+    if(!current||current.id!==id)return;
+    try{current=await api('GET','/api/case/'+id+'/ci-rerun')}catch(e){showErr(e);return}
+    renderCase(current)},15000)}
+$('btn-ci').onclick=()=>act('Starting CI run…',async()=>{
+  if(!confirm('This pushes the patch to a new branch and runs the project\'s GitHub Actions workflow on it, executing the generated code in CI. Continue?'))return;
+  current=await api('POST','/api/case/'+current.id+'/ci-rerun',{approved:true})});
 $('btn-rerun').onclick=()=>act('Submitting rerun…',async()=>{
   const f=$('rerun-file').files[0];if(!f)throw new Error('Choose a rerun log file.');
   const fd=new FormData();fd.append('file',f);current=await api('POST','/api/case/'+current.id+'/rerun',fd);

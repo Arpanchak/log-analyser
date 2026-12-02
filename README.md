@@ -23,10 +23,13 @@ Diagrams: [`docs/flow-diagram.md`](docs/flow-diagram.md) · Context for agents: 
 4. **Interactive loop**: below the confidence threshold the UI asks specific questions; answers are
    added as evidence and the analysis re-runs. A timeout without a stated *waiting_on* is capped at
    0.4 confidence and forces follow-up questions.
-5. **Patch** (repo mode only): the agent emits OLD/NEW blocks that must match the file exactly; the diff is built locally.
-6. **Rerun**: upload the log of a rerun with the patch applied.
-   - **Passed** → fix saved as *verified* in the KB; PR can be drafted.
-   - **Failed** → re-analysed with the new log; after 2 attempts an issue is offered.
+5. **Patch** (repo mode only): the model emits OLD/NEW blocks that must match the file exactly; the diff is built locally.
+6. **Rerun**: either upload the log of a rerun with the patch applied, or (project has a `ci_workflow`)
+   click **Run patch in CI** — after your confirmation the patch is pushed to a `log-analyser/fix-*`
+   branch and the project's GitHub Actions workflow is dispatched on it; the page polls the run, downloads the
+   log artifact and feeds it through the same rerun logic (see [CI rerun](#-ci-rerun-github-actions)).
+   - **Passed** → fix saved as *verified* in the KB; PR can be drafted (opened from the already-tested branch).
+   - **Failed** → fix branch deleted, re-analysed with the new log; after 2 attempts an issue is offered.
 7. **Approval gate**: drafts never publish. `create_issue` / `create_pr` require `approved=true`.
 
 | Mode | When | Capabilities |
@@ -44,6 +47,13 @@ Diagrams: [`docs/flow-diagram.md`](docs/flow-diagram.md) · Context for agents: 
 | Docker + Docker Compose | Not needed | ✅ Required |
 | watsonx Orchestrate agent `log_analysis_engine` + IBM Cloud API key | ✅ Required | ✅ Required (passed through `.env`) |
 | GitHub token | Optional | Optional |
+
+### Parallel analysis
+
+The MCP tool `analyse_all_failures(run_id, batch_size=0)` analyses all failed tests of a run concurrently
+(`batch_size` 0 = `ANALYSE_WORKERS`, default 5, max 20). Knowledge-base hits and already-analysed tests need no LLM call, and
+one failing test never aborts the rest. Keep `ANALYSE_WORKERS` within your LLM plan's rate limit
+(the Orchestrate plan's rate limit).
 
 ---
 
@@ -188,7 +198,7 @@ Register the server in your MCP client config:
 ```
 
 **Available tools:** `list_projects`, `add_project`, `submit_log`, `get_run`, `analyse_failure`,
-`provide_info`, `get_case`, `generate_patch`, `submit_rerun`, `draft_issue`, `create_issue`,
+`provide_info`, `get_case`, `generate_patch`, `submit_rerun`, `start_ci_rerun`, `check_ci_rerun`, `draft_issue`, `create_issue`,
 `draft_pull_request`, `create_pull_request`, `kb_search`
 
 Errors are returned as `{"error": "..."}` (never as 500s).

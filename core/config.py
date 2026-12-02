@@ -1,4 +1,4 @@
-"""Central configuration. Reads `.env` once (real environment variables win)."""
+﻿"""Central configuration. Reads `.env` once (real environment variables win)."""
 import os
 from pathlib import Path
 
@@ -45,17 +45,19 @@ ORCHESTRATE_API_KEY = _get("ORCHESTRATE_API_KEY")          # IBM Cloud API key (
 ORCHESTRATE_URL = _get("ORCHESTRATE_URL")                  # https://api.<region>.watson-orchestrate.cloud.ibm.com/instances/<id>
 ORCHESTRATE_AGENT_ID = _get("ORCHESTRATE_AGENT_ID")        # UUID of log_analysis_engine (orchestrate agents list -v)
 LLM_TIMEOUT_S = int(_get("LLM_TIMEOUT_S", default="300"))  # per-call timeout for the agent
+# Concurrent LLM analyses per run (service.analyse_run); hard-capped at 20.
+ANALYSE_WORKERS = int(_get("ANALYSE_WORKERS", default="5"))
 
 # ── Projects: every project's repo lives under PROJECTS_ROOT ─────────
 PROJECTS_ROOT = Path(_get("PROJECTS_ROOT", default=str(BASE_DIR / "projects")))
 
-# ── GitHub (issues / pull requests) ──────────────────────────────────
+# â”€â”€ GitHub (issues / pull requests) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 GITHUB_TOKEN = _get("GITHUB_TOKEN")
 GITHUB_REPO = _get("GITHUB_REPO")                    # default owner/name for projects without their own
 GITHUB_API = _get("GITHUB_API_URL", default="https://api.github.com")
 GITHUB_DRY_RUN = _bool("GITHUB_DRY_RUN", False)
 
-# ── Behaviour ────────────────────────────────────────────────────────
+# â”€â”€ Behaviour â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 CONFIDENCE_THRESHOLD = float(_get("CONFIDENCE_THRESHOLD", default="0.6"))
 MAX_EXCERPT_CHARS = int(_get("MAX_EXCERPT_CHARS", default="12000"))
 MAX_SOURCE_CHARS = int(_get("MAX_SOURCE_CHARS", default="14000"))
@@ -66,6 +68,10 @@ MAX_RUNS = int(_get("MAX_RUNS", default="30"))
 MAX_LOG_CHARS = int(_get("MAX_LOG_CHARS", default="20000000"))
 # Minimum similarity (0-1) for a knowledge-base entry to be reused without calling the LLM.
 KB_MATCH_THRESHOLD = float(_get("KB_MATCH_THRESHOLD", default="0.8"))
+# Max knowledge-base entries per project; the least useful are pruned when exceeded.
+KB_MAX_ENTRIES = int(_get("KB_MAX_ENTRIES", default="5000"))
+# A CI rerun (GitHub Actions) that has not produced a log after this many seconds is abandoned.
+CI_TIMEOUT_S = int(_get("CI_TIMEOUT_S", default="1800"))
 # Max provide_info rounds before warning the user (soft cap; overridable with force_continue).
 MAX_INFO_ROUNDS = int(_get("MAX_INFO_ROUNDS", default="3"))
 # Absolute max provide_info rounds (hard cap); auto-drafts an issue and cannot be overridden.

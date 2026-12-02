@@ -161,7 +161,8 @@ def available_projects():
 def add_project():
     d = _body()
     return jsonify(service.add_project(d.get("name", ""), d.get("path", ""), d.get("log_format", "auto"),
-                                       d.get("github_repo", ""), d.get("domain_hint", ""))), 201
+                                       d.get("github_repo", ""), d.get("domain_hint", ""),
+                                       d.get("ci_workflow", ""), d.get("ci_artifact", ""))), 201
 
 
 @app.post("/api/projects/clone")
@@ -175,8 +176,15 @@ def clone_project():
         log_format=d.get("log_format", "auto"),
         github_repo=d.get("github_repo", ""),
         domain_hint=d.get("domain_hint", ""),
+        ci_workflow=d.get("ci_workflow", ""),
+        ci_artifact=d.get("ci_artifact", ""),
     )
     return jsonify(result), 201
+
+
+@app.post("/api/projects/<name>/refresh")
+def refresh_project(name):
+    return jsonify(service.refresh_project(name))
 
 
 @app.delete("/api/projects/<name>")
@@ -190,10 +198,14 @@ def remove_project(name):
 @app.post("/api/runs")
 def submit_log():
     project, text, name = _log_from_request()
-    # Auto-save uploaded files to the uploads store (pasted text is not saved)
-    if request.files.get("file"):
+    is_file = bool(request.files.get("file"))
+    fields = request.form if is_file else _body()
+    source = fields.get("source") or "upload"
+    meta = {k: fields.get(k) for k in service.META_KEYS}
+    # Auto-save files uploaded by a person (pasted text and CI posts are not saved)
+    if is_file and source == "upload":
         _save_upload(text, name)
-    return jsonify(service.submit_log(project, text, name))
+    return jsonify(service.submit_log(project, text, name, source, meta))
 
 
 @app.get("/api/runs")
@@ -238,6 +250,16 @@ def rerun(case_id):
     return jsonify(service.submit_rerun(case_id, text))
 
 
+@app.post("/api/case/<case_id>/ci-rerun")
+def ci_rerun(case_id):
+    return jsonify(service.start_ci_rerun(case_id, _body().get("approved") is True))
+
+
+@app.get("/api/case/<case_id>/ci-rerun")
+def ci_rerun_status(case_id):
+    return jsonify(service.poll_ci_rerun(case_id))
+
+
 @app.post("/api/case/<case_id>/kb")
 def save_kb(case_id):
     return jsonify(service.save_to_kb(case_id))
@@ -246,7 +268,7 @@ def save_kb(case_id):
 @app.post("/api/case/<case_id>/draft/<kind>")
 def draft(case_id, kind):
     if kind == "issue":
-        return jsonify(service.draft_issue(case_id))
+        return jsonify(service.draft_issue(case_id, force=_body().get("force") is True))
     if kind == "pr":
         return jsonify(service.draft_pr(case_id))
     raise AppError("Unknown draft type.")

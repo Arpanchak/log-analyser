@@ -11,75 +11,160 @@ flowchart TD
     B --> C{"Result per test"}
     C -->|Passed| P["Report only"]
     C -->|Skipped| S["Report only<br/>never analysed"]
-    C -->|"Failed or parse error"| D["Analyse failure"]
+    C -->|"Failed or parse error"| PA["Analyse failed tests in parallel<br/>UI: up to 5 selected<br/>MCP analyse_all_failures: ANALYSE_WORKERS, max 20<br/>one failure never aborts the others"]
+    PA --> D["Analyse one failure"]
 
-    D --> E{"Knowledge base<br/>verified fix, similarity >= 0.8?"}
+    D --> E{"Project KB<br/>verified fix, similarity ≥ 0.8?"}
     E -->|Yes| F["Replay stored fix blocks on current code<br/>no LLM call"]
-    E -->|No| G["LLM analysis<br/>category, evidence, confidence<br/>source lookup from project repo"]
+    E -->|No| G["LLM analysis via the LLM router<br/>Bob Shell or watsonx.ai (UI switch)<br/>category, evidence, confidence<br/>source lookup from project repo"]
     G --> H{"Confident?"}
-    H -->|No| I["Ask user for more info<br/>re-analyse with the answers"]
-    I --> G
+    H -->|No| I["Ask user for more info<br/>re-analyse with the answers<br/>(soft cap: 3 rounds, hard cap: 5 rounds)"]
+    I -->|"rounds < soft cap (3)"| G
+    I -->|"rounds = soft cap (3)"| CAP["⚠ Warn user<br/>Continue 1 more round?<br/>or Draft Issue"]
+    CAP -->|"force_continue=true"| G
+    CAP -->|"Draft Issue"| N
+    I -->|"rounds = hard cap (5)"| N
     H -->|Yes| J{"Category"}
     J -->|"code fix possible<br/>repo mode"| K["Generate patch<br/>OLD/NEW blocks, diff built locally"]
     J -->|"product_bug"| N
-    J -->|"env_infra, other"| W["Show diagnosis<br/>optionally save to KB as suggested"]
+    J -->|"env_infra, other"| W["Show diagnosis<br/>optionally save to project KB as suggested"]
     F --> L
-    K --> L["Rerun with the patch<br/>manual rerun log upload today<br/>Jenkins trigger (later)"]
+    K --> L{"Rerun with the patch"}
 
-    L --> M["submit_rerun<br/>parse the rerun log"]
+    L -->|"Upload the rerun log"| M
+    L -->|"Run patch in CI<br/>human approval first<br/>GitHub Actions on a log-analyser/fix-* branch<br/>Jenkins (later)"| CI["Dispatch workflow, poll the run<br/>download the log artifact<br/>timeout or unreadable log: back to pending"]
+    CI --> M["submit_rerun<br/>parse the rerun log"]
     M --> Q{"Test passes now?"}
-    Q -->|Yes| R["Draft pull request<br/>human approval, then GitHub API"]
-    Q -->|"No, attempts left (max 2)"| T["Re-analyse<br/>previous analysis + new log"]
+    Q -->|Yes| R["Draft pull request<br/>human approval, then GitHub API<br/>opened from the tested CI branch"]
+    Q -->|"No, attempts left (max 2)"| T["Re-analyse<br/>previous analysis + new log<br/>CI branch deleted"]
     T --> G
-    Q -->|"No, attempts exhausted"| N["Draft issue<br/>human approval, then GitHub API<br/>evidence + fix attempts"]
+    Q -->|"No, attempts exhausted (2)"| N["Draft issue<br/>auto-drafted, human approval, then GitHub API<br/>evidence + fix attempts"]
 
-    R --> U["KB: problem + fix, status verified"]
-    N --> V["KB: problem, status open_issue"]
+    R --> U["Project KB: problem + fix<br/>status = verified"]
+    N --> V["Project KB: problem<br/>status = open_issue"]
 ```
 
-## 2. Components
+## 2. Architecture
+
+### 2.1 Layers and components
+
+```mermaid
+flowchart TB
+    subgraph Clients["Clients"]
+        UI["Web UI<br/>3 tabs, LLM backend selector in the header"]
+        AG["MCP clients<br/>Bob, other agents<br/>watsonx Orchestrate (later)"]
+    end
+
+    subgraph Entry["Entry points - one process each, same code"]
+        FL["app.py<br/>Flask JSON API + SPA"]
+        MC["mcp_server.py<br/>17 MCP tools"]
+    end
+
+    subgraph Core["core/ - log-analyser-v2 container"]
+        SV["service.py<br/>all orchestration<br/>the only layer web and MCP call"]
+        PR["analyse_run<br/>thread pool, ANALYSE_WORKERS"]
+        REG["projects.py<br/>registry, projects.json"]
+        PAR["parsers.py + extract.py<br/>deterministic, no LLM"]
+        LOC["locator.py<br/>stack frames to repo files"]
+        CLS["classifier.py<br/>confidence gate, needs-info loop"]
+        PAT["patcher.py<br/>exact-match blocks + difflib"]
+        KB[("kb.py<br/>SQLite + FTS5")]
+        GH["github.py<br/>approval gate, dry-run, CI rerun"]
+        ST[("store.py<br/>runs and cases, JSON<br/>per-object lock files")]
+        ROUTER["llm.py - LLM router<br/>active backend = UI override<br/>or LLM_BACKEND from .env"]
+        OV[("DATA_DIR/llm-backend.json<br/>UI override, shared by all processes")]
+        BOB["llm_bob.py<br/>Bob CLI subprocess"]
+        WX["llm_watsonx.py<br/>ibm-watsonx-ai SDK<br/>shared thread-safe client"]
+        HTTPB["HTTP client<br/>OpenAI-compatible"]
+    end
+
+    subgraph External["External"]
+        BOBS["Bob service<br/>BOBSHELL_API_KEY"]
+        WXAI["watsonx.ai<br/>region endpoint, project ID"]
+        OAI["OpenAI-compatible endpoint"]
+        GHB["GitHub<br/>issues, PRs, Actions"]
+        JK["Jenkins (later)"]
+        REPOS[("Project repos<br/>read-only under PROJECTS_ROOT")]
+    end
+
+    UI --> FL
+    AG --> MC
+    FL --> SV
+    MC --> SV
+    SV --> PR
+    PR --> SV
+    SV --> REG
+    SV --> PAR
+    SV --> LOC --> REPOS
+    SV --> CLS
+    SV --> PAT --> REPOS
+    CLS --> KB
+    SV --> KB
+    SV --> GH --> GHB
+    SV --> ST
+    SV -.-> JK
+    CLS --> ROUTER
+    PAT --> ROUTER
+    ROUTER --> OV
+    ROUTER --> BOB --> BOBS
+    ROUTER --> WX --> WXAI
+    ROUTER --> HTTPB --> OAI
+    FL -->|"POST /api/llm-backend"| ROUTER
+```
+
+### 2.2 Layer responsibilities
+
+| Layer | Files | Rule |
+|---|---|---|
+| Clients | Web UI, MCP clients | Never talk to `core/` internals; only the entry points |
+| Entry points | `app.py`, `mcp_server.py` | Map `AppError` to HTTP 4xx or `{"error": ...}`; no business logic |
+| Orchestration | `core/service.py` | Single place that sequences parse, analyse, patch, rerun, publish |
+| Domain | parsers, locator, classifier, patcher, kb | Pure logic; the LLM is only reached through the router |
+| LLM router | `core/llm.py` | Every LLM call goes through `llm.chat()`; backend chosen by `llm.active_backend()` |
+| LLM backends | `llm_bob.py`, `llm_watsonx.py`, HTTP | Same contract: `{content, prompt_tokens, completion_tokens, elapsed_s}`; must be thread-safe |
+| Persistence | `store.py`, `kb.py`, `projects.py`, override file | JSON/SQLite under `DATA_DIR`; read-modify-write of runs and cases goes through `store.update` |
+| Integrations | `github.py` | All GitHub calls; publishes only when `approved is True` |
+
+### 2.3 LLM backend selection
 
 ```mermaid
 flowchart LR
-    subgraph Clients
-        UI["Web UI<br/>light theme"]
-        AG["MCP clients<br/>Bob or other agents"]
-    end
-
-    subgraph Service["log-analyser-v2 container"]
-        API["Flask API + MCP server<br/>both call core/service.py"]
-        REG["Project registry<br/>projects.json"]
-        PAR["Log parsers<br/>core/parsers.py"]
-        ANA["Classifier<br/>interactive needs-info loop"]
-        KB[("Knowledge base<br/>SQLite")]
-        PAT["Patcher<br/>exact-match blocks + difflib"]
-        GH["GitHub client<br/>approval gate, dry-run"]
-        JEN["Jenkins client (later)"]
-        ST[("Run and case store<br/>JSON files")]
-    end
-
-    subgraph External
-        LLM["LLM endpoint<br/>OpenAI-compatible"]
-        GHB["GitHub<br/>issues and PRs"]
-        JK["Jenkins (later)"]
-        REPOS[("Project repos<br/>mounted read-only under PROJECTS_ROOT")]
-    end
-
-    UI --> API
-    AG --> API
-    API --> REG
-    API --> PAR
-    API --> ANA
-    ANA --> KB
-    ANA --> LLM
-    ANA --> REPOS
-    API --> PAT
-    PAT --> REPOS
-    PAT --> LLM
-    API --> GH --> GHB
-    API --> ST
-    API -.-> JEN -.-> JK
+    ENV[".env<br/>LLM_BACKEND (default)"] --> ACT{"llm.active_backend()"}
+    OVR["UI override<br/>DATA_DIR/llm-backend.json"] --> ACT
+    ACT -->|bob_shell| BOB["Bob Shell CLI"]
+    ACT -->|watsonx| WX["watsonx.ai SDK"]
+    ACT -->|http| HT["OpenAI-compatible HTTP"]
+    UIS["Header dropdown<br/>only configured backends selectable<br/>'.env default' removes the override"] -->|"POST /api/llm-backend"| OVR
+    ACT --> CASE["Each case records<br/>llm: {backend, model}"]
 ```
+
+The override wins over `.env`, applies to the web workers and the MCP server, and survives restarts.
+The UI has no authentication, so anyone who can open it can switch the backend.
+
+### 2.4 Parallel analysis
+
+```mermaid
+sequenceDiagram
+    participant C as UI or MCP client
+    participant S as service.analyse_run
+    participant W as Worker threads (N)
+    participant L as LLM router
+    participant R as Run file (store.update)
+    C->>S: analyse_all_failures(run_id, batch_size)
+    S->>W: one task per failed test (N = batch_size or ANALYSE_WORKERS, max 20)
+    par test 1
+        W->>W: KB lookup, replay on hit (no LLM)
+        W->>L: classify on a miss
+        W->>R: link case_id (lock, re-read, write)
+    and test 2 ... N
+        W->>L: classify
+        W->>R: link case_id (lock, re-read, write)
+    end
+    W-->>S: results in test order, errors collected
+    S-->>C: {total_failed, analysed, workers, results, errors}
+```
+
+Keep `ANALYSE_WORKERS` within the LLM plan's rate limit (watsonx.ai Lite: 2 requests/s; Essentials and Standard: 8).
 
 ## 3. Project registry entry
 
@@ -90,6 +175,7 @@ flowchart LR
 | `log_format` | `auto`, `pytest`, `junit`, `go`, `maven`, `generic` |
 | `github_repo` | `org/repo` for issues and PRs (falls back to `GITHUB_REPO`) |
 | `domain_hint` | free text added to the classifier prompt |
+| `ci_workflow`, `ci_artifact` | GitHub Actions workflow and artifact name used by "Run patch in CI" |
 | Jenkins job and parameters **(later)** | job name; parameters for branch and test selector |
 
 ## 4. Re-analysis loop
@@ -98,46 +184,70 @@ flowchart LR
 sequenceDiagram
     participant U as User or agent
     participant S as Log Analyser
-    participant L as LLM
+    participant L as LLM (Bob or watsonx.ai)
     participant G as GitHub
     U->>S: submit_log(project, log)
     S->>S: Parse per-test results
-    U->>S: analyse_failure(test)
-    S->>S: KB lookup (miss)
+    U->>S: analyse_failure(test) or analyse_all_failures(run)
+    S->>S: Project KB lookup (miss)
     S->>L: Classify with log + source
     L-->>S: Low confidence + questions
-    S-->>U: Ask for more info
+    S-->>U: Ask for more info (round 1 of 3)
     U->>S: provide_info(answer)
     S->>L: Re-classify with the answer
-    L-->>S: Diagnosis
+    L-->>S: Still needs info (round 2, 3 …)
+    Note over S,U: Soft cap hit (round = MAX_INFO_ROUNDS, default 3)
+    S-->>U: ⚠ Max rounds reached — continue or draft issue?
+    alt User continues (force_continue=true)
+        U->>S: provide_info(answer, force_continue=true)
+        S->>L: Re-classify
+        L-->>S: Diagnosis or still needs info
+        Note over S: Hard cap (MAX_INFO_ROUNDS_HARD, default 5) — auto-draft issue
+    else User drafts issue
+        S-->>U: Draft issue (auto-generated)
+    end
+    Note over U,S: Happy path after confident diagnosis
     U->>S: generate_patch
     S->>L: Request OLD/NEW blocks
     L-->>S: Blocks (validated against the file)
-    Note over U,S: Rerun with the patch (Jenkins later)
-    U->>S: submit_rerun(log)
+    alt Rerun log uploaded
+        U->>S: submit_rerun(log)
+    else Run patch in CI (approved=true after a human agreed)
+        U->>S: start_ci_rerun(case_id, approved=true)
+        S->>G: Push log-analyser/fix-* branch, dispatch workflow
+        U->>S: check_ci_rerun(case_id) until finished
+        S->>G: Find run, download log artifact
+        S->>S: submit_rerun(artifact log)
+    end
     alt Test passes
-        S->>S: KB entry = verified
+        S->>S: Project KB entry = verified
         S-->>U: Draft pull request
         U->>S: create_pull_request(approved=true)
-        S->>G: Branch, commit, PR
-    else Test still fails
+        S->>G: Open PR from the tested branch (or via contents API)
+    else Test still fails (attempt 1 of 2)
+        S->>G: Delete the fix branch
         S->>L: Re-analyse with new log + previous analysis
-        Note over S: After 2 attempts, issue is offered
-        S-->>U: Draft issue
+    else Attempts exhausted (2 of 2)
+        S->>S: Auto-draft issue
+        S-->>U: Draft issue (attempts exhausted)
         U->>S: create_issue(approved=true)
         S->>G: Create issue
     end
 ```
 
-## 5. watsonx Orchestrate — 4 collaborator agents
+At most 3 CI runs are started per case. A CI timeout or an unreadable log returns the case to `pending`, so a log can still be uploaded.
 
-In watsonx Orchestrate, the 15 MCP tools are split across **4 collaborator agents**
-(Orchestrate's term for sub-agents). A supervisor/orchestrator agent receives the user's
-request and delegates to the right collaborator.
+## 5. watsonx Orchestrate — collaborator agents (later)
+
+Not required. The web UI and the MCP server work without it. If you add it, the 17 MCP tools can be
+registered in Orchestrate and split across **4 collaborator agents** (Orchestrate's term for
+sub-agents), with a supervisor agent that delegates to them. Before connecting, add authentication to
+the MCP endpoint and avoid passing whole logs through the model (`submit_log` and `submit_rerun` take
+the log text as an argument).
 
 ```mermaid
 flowchart TD
-    OR(["🧠 Orchestrator Agent\n(supervisor)\nRoutes tasks, enforces\nhuman-approval gate"])
+    OR(["🧠 Orchestrator Agent<br/>(supervisor)<br/>Routes tasks, enforces<br/>human-approval gate"])
 
     subgraph PA["🔧 Project Agent"]
         PA1["list_projects"]
@@ -156,7 +266,9 @@ flowchart TD
     subgraph FA["🩹 Fix Agent"]
         FA1["generate_patch"]
         FA2["submit_rerun"]
-        FA3["kb_search"]
+        FA3["check_ci_rerun"]
+        FA4["kb_search"]
+        FA5["start_ci_rerun ⚠️ approved=true"]
     end
 
     subgraph GA["🐙 GitHub Agent"]
@@ -187,9 +299,11 @@ flowchart TD
 | Fix Agent | GitHub Agent | `rerun.status = "passed"` | `case_id` with patch |
 | Fix Agent | GitHub Agent | `rerun.status = "failed"`, attempts exhausted | `case_id` |
 
-> **Safety:** `create_issue` and `create_pull_request` require `approved=true`. The orchestrator
-> must surface the draft to the user and wait for explicit confirmation before the GitHub Agent
-> calls either tool. This gate is enforced in the MCP tool itself and cannot be bypassed.
+> **Safety:** `create_issue`, `create_pull_request` and `start_ci_rerun` require `approved=true`.
+> The server rejects calls without it, but the calling agent supplies that value. The orchestrator
+> must surface the draft to the user and wait for explicit confirmation before passing `approved=true`.
+> A simpler split is two agents: **Triage** (everything that only reads or drafts) and **Publisher**
+> (the three approval-gated tools).
 
 ---
 
@@ -200,3 +314,5 @@ flowchart TD
 - A timeout is a symptom: without a stated awaited operation, confidence is capped and the user is asked questions.
 - Nothing is published without `approved=true`; `GITHUB_DRY_RUN` allows rehearsals.
 - Repositories are read-only inputs; PRs are created through the GitHub API.
+- The LLM is swappable: Bob Shell and watsonx.ai sit behind one router, `.env` sets the default, the UI can override it, and every case records which backend and model produced it.
+- Failed tests are analysed in parallel; shared run files are updated under a per-object lock so no `case_id` link is lost.

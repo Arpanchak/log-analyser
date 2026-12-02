@@ -10,7 +10,7 @@ TEST_ID = "tests/test_a.py::test_boom"
 
 EXPECTED_TOOLS = {
     "list_projects", "add_project", "submit_log", "get_run", "analyse_failure", "analyse_all_failures", "provide_info",
-    "get_case", "generate_patch", "submit_rerun", "draft_issue", "create_issue",
+    "get_case", "generate_patch", "submit_rerun", "start_ci_rerun", "check_ci_rerun", "draft_issue", "create_issue",
     "draft_pull_request", "create_pull_request", "kb_search"}
 
 
